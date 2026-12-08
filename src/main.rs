@@ -180,6 +180,7 @@ struct AppState {
     selected_remote: RefCell<HashSet<String>>,
     download_sel: gtk::Button,
     delete_sel: gtk::Button,
+    dock_paned: gtk::Paned,
 }
 
 struct TerminalPane {
@@ -513,6 +514,7 @@ fn build_ui(app: &adw::Application) {
         selected_remote: RefCell::new(HashSet::new()),
         download_sel,
         delete_sel,
+        dock_paned: terminal_area.clone(),
     });
     apply_styles(&state);
 
@@ -718,14 +720,17 @@ fn row_with_icon(name: &str, is_dir: bool) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     line.add_css_class("file-row");
-    line.append(&gtk::Image::from_icon_name(if is_dir {
+    let icon = gtk::Image::from_icon_name(if is_dir {
         "folder-symbolic"
     } else {
         "text-x-generic-symbolic"
-    }));
+    });
+    icon.add_css_class("file-icon");
+    line.append(&icon);
     let label = gtk::Label::new(Some(name));
     label.add_css_class("file-label");
     label.set_xalign(0.0);
+    label.set_hexpand(true);
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     line.append(&label);
     row.set_child(Some(&line));
@@ -870,6 +875,7 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
         state.remote_path.set_text("远程（连接 SSH 后显示）");
         let row = row_with_icon("当前会话不是 SSH", false);
         state.remote_list.append(&row);
+        update_selection_buttons(state);
         return false;
     };
     let cwd = state.remote_cwd.borrow().clone();
@@ -945,7 +951,7 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
             check.set_can_target(false);
             check.set_can_focus(false);
             if let Some(line) = row.child().and_downcast::<gtk::Box>() {
-                line.append(&check);
+                line.prepend(&check);
             }
             let sel_state = Rc::clone(state);
             let sel_path = path.clone();
@@ -1216,10 +1222,11 @@ fn spec_from_server(server: &Server) -> SessionSpec {
 
 fn update_selection_buttons(state: &Rc<AppState>) {
     let count = state.selected_remote.borrow().len();
+    let connected = ssh_endpoint(state).is_some();
     state.download_sel.set_label(&format!("下载 ({count})"));
     state.delete_sel.set_label(&format!("删除 ({count})"));
-    state.download_sel.set_visible(count > 0);
-    state.delete_sel.set_visible(count > 0);
+    state.download_sel.set_visible(connected);
+    state.delete_sel.set_visible(connected);
     state.download_sel.set_sensitive(count > 0);
     state.delete_sel.set_sensitive(count > 0);
 }
@@ -1673,6 +1680,7 @@ fn apply_css(state: &Rc<AppState>, scale_percent: f64) {
          .dock-actions {{ padding: 0 10px {ap}px 10px; background: transparent; }}\
          .dock-actions button {{ min-height: {bh}px; padding: {bp}px 10px; }}\
          .file-row {{ padding: {rp}px 12px; min-height: {rh}px; }}\
+         .file-icon {{ -gtk-icon-size: {ip}px; }}\
          .file-label {{ font-size: {ft}px; }}\
          .preset-bar {{ background: alpha(currentColor, 0.03); border-top: 1px solid alpha(currentColor, 0.06); }}\
          .preset-button {{ font-size: {ft}px; min-height: {bh}px; padding: {bp}px 12px; border-radius: 999px; }}\
@@ -1684,12 +1692,16 @@ fn apply_css(state: &Rc<AppState>, scale_percent: f64) {
         bp = (2.0 * s).round(),
         ph = (2.0 * s).round(),
         pt = (11.0 * s).round(),
-        rp = (5.0 * s).round(),
+        rp = (6.0 * s).round(),
         ap = (3.0 * s).round(),
-        rh = (20.0 * s).round(),
+        ip = (16.0 * s).round(),
+        rh = (26.0 * s).round(),
         ft = (13.0 * s).round(),
     );
     state.ui_provider.load_from_string(&css);
+    state
+        .dock_paned
+        .set_position((340.0 * s).round() as i32);
 }
 
 fn show_about(window: &adw::ApplicationWindow) {
