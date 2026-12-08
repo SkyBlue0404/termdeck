@@ -175,10 +175,11 @@ struct AppState {
     remote_cwd: RefCell<String>,
     follow: Rc<Cell<bool>>,
     transfer_tx: mpsc::Sender<String>,
+    ui_provider: gtk::CssProvider,
 }
 
 struct TerminalPane {
-    root: gtk::Overlay,
+    root: gtk::Box,
     terminal: vte4::Terminal,
     spec: SessionSpec,
     pid: Rc<Cell<Option<glib::Pid>>>,
@@ -197,16 +198,21 @@ impl TerminalPane {
             .hexpand(true)
             .vexpand(true)
             .build();
+        let pane_title = gtk::Label::new(Some(&spec.title));
+        pane_title.add_css_class("pane-title");
+        pane_title.set_xalign(0.0);
+        pane_title.set_hexpand(true);
+        pane_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let close = gtk::Button::from_icon_name("window-close-symbolic");
-        close.add_css_class("circular");
         close.add_css_class("flat");
-        close.set_halign(gtk::Align::End);
-        close.set_valign(gtk::Align::Start);
-        close.set_margin_top(6);
-        close.set_margin_end(6);
         close.set_tooltip_text(Some("关闭分屏"));
-        let root = gtk::Overlay::builder().child(&scroller).build();
-        root.add_overlay(&close);
+        let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        header.add_css_class("pane-head");
+        header.append(&pane_title);
+        header.append(&close);
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&header);
+        root.append(&scroller);
 
         let pane = Rc::new(Self {
             root,
@@ -216,7 +222,7 @@ impl TerminalPane {
         });
 
         close.connect_clicked({
-            let root = pane.root.clone();
+            let root: gtk::Widget = pane.root.clone().upcast();
             move |_| close_pane(&root)
         });
 
@@ -274,18 +280,11 @@ fn alert(window: &adw::ApplicationWindow, heading: &str, body: &str) {
 }
 
 fn build_ui(app: &adw::Application) {
-    let provider = gtk::CssProvider::new();
-    provider.load_from_string(
-        ".pane-toolbar { padding: 2px 6px; background: alpha(currentColor, 0.04); }\
-         .pane-toolbar button { min-height: 24px; min-width: 24px; padding: 2px; }\
-         .server-chip { font-weight: 600; }\
-         list.navigation-sidebar row { border-radius: 6px; }\
-         .preset-bar { padding: 2px 0; }",
-    );
+    let ui_provider = gtk::CssProvider::new();
     if let Some(display) = gdk::Display::default() {
         gtk::style_context_add_provider_for_display(
             &display,
-            &provider,
+            &ui_provider,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
     }
@@ -305,11 +304,11 @@ fn build_ui(app: &adw::Application) {
         .build();
     header.pack_end(&menu_button);
 
-    let split_v = gtk::Button::from_icon_name("view-grid-symbolic");
+    let split_v = gtk::Button::with_label("上下");
     split_v.set_tooltip_text(Some("上下分屏"));
     split_v.add_css_class("flat");
 
-    let split_h = gtk::Button::from_icon_name("view-dual-symbolic");
+    let split_h = gtk::Button::with_label("左右");
     split_h.set_tooltip_text(Some("左右分屏"));
     split_h.add_css_class("flat");
 
@@ -323,20 +322,19 @@ fn build_ui(app: &adw::Application) {
     servers_row.set_margin_end(8);
     servers_row.set_margin_top(4);
     servers_row.set_margin_bottom(4);
-    let servers_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    servers_bar.add_css_class("toolbar");
-    servers_bar.append(&gtk::Label::new(Some("服务器")));
-    servers_bar.append(
-        &gtk::ScrolledWindow::builder()
-            .child(&servers_row)
-            .vscrollbar_policy(gtk::PolicyType::Never)
-            .hscrollbar_policy(gtk::PolicyType::Automatic)
-            .hexpand(true)
-            .build(),
-    );
+    let servers_scroller = gtk::ScrolledWindow::builder()
+        .child(&servers_row)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .hexpand(true)
+        .build();
 
     let pane_toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     pane_toolbar.add_css_class("pane-toolbar");
+    let servers_label = gtk::Label::new(Some("已保存服务器"));
+    servers_label.add_css_class("dim-label");
+    pane_toolbar.append(&servers_label);
+    pane_toolbar.append(&servers_scroller);
     let pane_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     pane_spacer.set_hexpand(true);
     pane_toolbar.append(&pane_spacer);
@@ -456,7 +454,6 @@ fn build_ui(app: &adw::Application) {
     preset_bar.append(&preset_scroller);
 
     let right = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    right.append(&servers_bar);
     right.append(&terminal_area);
     right.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     right.append(&preset_bar);
@@ -497,7 +494,9 @@ fn build_ui(app: &adw::Application) {
         remote_cwd: RefCell::new(".".into()),
         follow: Rc::new(Cell::new(false)),
         transfer_tx,
+        ui_provider,
     });
+    apply_styles(&state);
 
     glib::timeout_add_local(Duration::from_millis(200), {
         let window = window.clone();
@@ -665,6 +664,7 @@ fn row_with_icon(name: &str, is_dir: bool) -> gtk::ListBoxRow {
         "text-x-generic-symbolic"
     }));
     let label = gtk::Label::new(Some(name));
+    label.add_css_class("file-label");
     label.set_xalign(0.0);
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     line.append(&label);
@@ -1140,6 +1140,7 @@ fn show_group(state: &Rc<AppState>) {
         let button = gtk::Button::with_label(&preset.label);
         button.set_tooltip_text(Some(&preset.command));
         button.add_css_class("pill");
+        button.add_css_class("preset-button");
         let pane_state = Rc::clone(state);
         let command = preset.command.clone();
         button.connect_clicked(move |_| {
@@ -1169,16 +1170,23 @@ fn open_tab(state: &Rc<AppState>, spec: SessionSpec) {
     }
 }
 
-fn close_pane(root: &gtk::Overlay) {
+fn close_pane(root: &gtk::Widget) {
     let Some(parent) = root.parent() else { return };
     let Some(paned) = parent.downcast_ref::<gtk::Paned>() else {
         return;
     };
-    let target: gtk::Widget = root.clone().upcast();
-    let sibling = if paned.start_child().as_ref() == Some(&target) {
-        paned.end_child()
+    let target = root.clone();
+    let closing_start = paned.start_child().as_ref() == Some(&target);
+    // Detach the pane that stays before the paned goes away, or it is still
+    // parented when we try to append it to the grandparent.
+    let sibling = if closing_start {
+        let child = paned.end_child();
+        paned.set_end_child(None::<&gtk::Widget>);
+        child
     } else {
-        paned.start_child()
+        let child = paned.start_child();
+        paned.set_start_child(None::<&gtk::Widget>);
+        child
     };
     let Some(sibling) = sibling else { return };
     let Some(grand) = paned.parent() else { return };
@@ -1204,6 +1212,11 @@ fn split_active(state: &Rc<AppState>, orientation: gtk::Orientation) {
         .orientation(orientation)
         .resize_start_child(true)
         .resize_end_child(true)
+        .position(if orientation == gtk::Orientation::Horizontal {
+            520
+        } else {
+            320
+        })
         .build();
 
     let Some(parent) = pane.root.parent() else { return };
@@ -1450,6 +1463,22 @@ fn collect_rows(list: &gtk::ListBox) -> Vec<(String, String)> {
     out
 }
 
+fn apply_styles(state: &Rc<AppState>) {
+    let config = state.config.borrow();
+    let css = format!(
+        ".pane-toolbar {{ padding: 2px 6px; background: alpha(currentColor, 0.04); }}\
+         .pane-toolbar button {{ min-height: 24px; min-width: 24px; padding: 2px; }}\
+         .server-chip {{ font-weight: 600; }}\
+         .pane-head {{ padding: 2px 6px; background: alpha(currentColor, 0.05); }}\
+         .pane-title {{ font-size: 0.8rem; }}\
+         .file-label {{ font-size: {}px; }}\
+         .preset-button {{ font-size: {}px; }}\
+         list.navigation-sidebar row {{ border-radius: 6px; }}",
+        config.file_font_px, config.preset_font_px
+    );
+    state.ui_provider.load_from_string(&css);
+}
+
 fn show_about(window: &adw::ApplicationWindow) {
     let dialog = adw::AboutDialog::builder()
         .application_name("TermDeck")
@@ -1529,6 +1558,19 @@ fn open_settings(state: &Rc<AppState>) {
     let add_group = gtk::Button::with_label("添加分组");
     let remove_group = gtk::Button::with_label("删除当前分组");
 
+    let file_font = gtk::SpinButton::with_range(8.0, 28.0, 1.0);
+    file_font.set_value(working.borrow().file_font_px);
+    let preset_font = gtk::SpinButton::with_range(8.0, 28.0, 1.0);
+    preset_font.set_value(working.borrow().preset_font_px);
+    let ui_title = gtk::Label::new(Some("界面"));
+    ui_title.set_xalign(0.0);
+    ui_title.add_css_class("heading");
+    let font_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    font_line.append(&gtk::Label::new(Some("文件区文字大小")));
+    font_line.append(&file_font);
+    font_line.append(&gtk::Label::new(Some("按键文字大小")));
+    font_line.append(&preset_font);
+
     let servers_title = gtk::Label::new(Some("服务器"));
     servers_title.set_xalign(0.0);
     servers_title.add_css_class("heading");
@@ -1560,6 +1602,9 @@ fn open_settings(state: &Rc<AppState>) {
     new_group_line.append(&add_group_entry);
     new_group_line.append(&add_group);
     content.append(&new_group_line);
+    content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    content.append(&ui_title);
+    content.append(&font_line);
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     buttons.set_halign(gtk::Align::End);
@@ -1655,6 +1700,8 @@ fn open_settings(state: &Rc<AppState>) {
         let commit_commands = Rc::clone(&commit_commands);
         let servers_list = servers_list.clone();
         let dialog = dialog.clone();
+        let file_font = file_font.clone();
+        let preset_font = preset_font.clone();
         move |_| {
             commit_commands();
             let servers: Vec<Server> = collect_servers(&servers_list)
@@ -1664,8 +1711,11 @@ fn open_settings(state: &Rc<AppState>) {
                 })
                 .collect();
             working.borrow_mut().servers = servers;
+            working.borrow_mut().file_font_px = file_font.value();
+            working.borrow_mut().preset_font_px = preset_font.value();
             config::save(&working.borrow().clone());
             *state.config.borrow_mut() = working.borrow().clone();
+            apply_styles(&state);
             fill_servers(&state);
             fill_groups(&state);
             show_group(&state);

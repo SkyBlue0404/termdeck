@@ -38,12 +38,22 @@ pub struct Server {
     pub target: String,
 }
 
+fn default_font() -> f64 {
+    13.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub groups: Vec<Group>,
     #[serde(default)]
     pub servers: Vec<Server>,
+    /// Font size of the file lists, in points.
+    #[serde(default = "default_font")]
+    pub file_font_px: f64,
+    /// Font size of the preset command buttons, in points.
+    #[serde(default = "default_font")]
+    pub preset_font_px: f64,
 }
 
 impl Default for Config {
@@ -89,6 +99,8 @@ impl Default for Config {
                 ),
             ],
             servers: Vec::new(),
+            file_font_px: default_font(),
+            preset_font_px: default_font(),
         }
     }
 }
