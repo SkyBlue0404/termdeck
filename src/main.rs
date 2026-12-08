@@ -645,6 +645,29 @@ fn shell_quote(path: &str) -> String {
     format!("'{}'", path.replace('\'', r#"'\''"#))
 }
 
+
+fn remote_join(cwd: &str, name: &str) -> String {
+    if cwd == "." {
+        format!("./{name}")
+    } else if cwd == "/" {
+        format!("/{name}")
+    } else {
+        format!("{}/{}", cwd.trim_end_matches('/'), name)
+    }
+}
+
+fn remote_parent(cwd: &str) -> String {
+    if cwd == "." || cwd == "/" {
+        return cwd.to_string();
+    }
+    let trimmed = cwd.trim_end_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some(("", _)) => "/".to_string(),
+        Some((parent, _)) if !parent.is_empty() => parent.to_string(),
+        _ => ".".to_string(),
+    }
+}
+
 fn clear_list(list: &gtk::ListBox) {
     while let Some(row) = list.row_at_index(0) {
         list.remove(&row);
@@ -823,7 +846,7 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
         Ok(output) if output.status.success() => output,
         Ok(output) => {
             let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let label = gtk::Label::new(Some(&format!("等待 ssh 登录完成… {message}")));
+            let label = gtk::Label::new(Some(&format!("无法列出远程目录：{message}")));
             label.add_css_class("dim-label");
             label.set_xalign(0.0);
             label.set_margin_start(10);
@@ -840,16 +863,12 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
         }
     };
 
-    if cwd != "." {
+    if cwd != "." && cwd != "/" {
         let row = row_with_icon("..", true);
         let row_state = Rc::clone(state);
         on_click(&row, move || {
             let current = row_state.remote_cwd.borrow().clone();
-            let parent = match current.rsplit_once('/') {
-                Some((parent, _)) if !parent.is_empty() => parent.to_string(),
-                _ => ".".to_string(),
-            };
-            *row_state.remote_cwd.borrow_mut() = parent;
+            *row_state.remote_cwd.borrow_mut() = remote_parent(&current);
             refresh_remote(&row_state);
         });
         state.remote_list.append(&row);
@@ -863,11 +882,7 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
         }
         let is_dir = line.ends_with('/');
         let name = line.trim_end_matches('/').to_string();
-        let path = if cwd == "." {
-            format!("./{name}")
-        } else {
-            format!("{}/{}", cwd.trim_end_matches('/'), name)
-        };
+        let path = remote_join(&cwd, &name);
         let row = row_with_icon(&name, is_dir);
         if is_dir {
             let state = Rc::clone(state);
