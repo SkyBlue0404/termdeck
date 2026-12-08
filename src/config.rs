@@ -1,7 +1,5 @@
-//! Preset command groups, loaded from `~/.config/termdeck/config.json`.
-//!
-//! A group is what the bottom bar shows at once, so one project can have its
-//! own set of commands without crowding the others.
+//! Saved servers and preset command groups, in
+//! `~/.config/termdeck/config.json`.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -19,9 +17,19 @@ pub struct Group {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Server {
+    pub name: String,
+    /// Anything the new-session box accepts: `user@host`, with an optional
+    /// `-p port`.
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub groups: Vec<Group>,
+    #[serde(default)]
+    pub servers: Vec<Server>,
 }
 
 impl Default for Config {
@@ -66,6 +74,7 @@ impl Default for Config {
                     ],
                 ),
             ],
+            servers: Vec::new(),
         }
     }
 }
@@ -73,12 +82,12 @@ impl Default for Config {
 fn path() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+        });
     base.join("termdeck").join("config.json")
 }
 
-/// Read the user's config, writing the defaults out on first run so the
-/// file is there to edit.
 pub fn load() -> Config {
     let path = path();
     if let Ok(text) = std::fs::read_to_string(&path) {
@@ -87,11 +96,16 @@ pub fn load() -> Config {
         }
     }
     let config = Config::default();
+    save(&config);
+    config
+}
+
+pub fn save(config: &Config) {
+    let path = path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(text) = serde_json::to_string_pretty(&config) {
+    if let Ok(text) = serde_json::to_string_pretty(config) {
         let _ = std::fs::write(&path, text);
     }
-    config
 }

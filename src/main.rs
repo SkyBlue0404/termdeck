@@ -1,25 +1,21 @@
 //! TermDeck — a terminal-first remote workspace.
 //!
-//! Layout: a file panel on the left, the terminal filling the rest, preset
-//! command buttons underneath (grouped per project), and session tabs with
-//! WindTerm-style horizontal and vertical splits.
-//!
-//! SSH sessions share one OpenSSH control socket, so the file panel can list,
-//! download and upload over the connection the terminal already logged in,
-//! without asking for a password again.
+//! Saved servers sit at the top; the terminal fills the middle; preset
+//! command buttons run underneath. The left dock shows the local folder and,
+//! once an SSH session is up, the remote folder on the same connection.
 
 mod config;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
 
 use adw::prelude::*;
-use gtk::{gio, glib};
+use gtk::{gdk, gio, glib};
 use vte4::prelude::*;
 
-use config::{Config, Group};
+use config::{Config, Group, Preset, Server};
 
 #[derive(Clone)]
 enum Kind {
@@ -31,7 +27,6 @@ enum Kind {
     Vnc(String),
 }
 
-/// What a pane runs: the argv, where to start it, and what it talks to.
 #[derive(Clone)]
 struct SessionSpec {
     title: String,
@@ -61,9 +56,6 @@ impl SessionSpec {
         }
     }
 
-    /// One line in the new-session box:
-    /// `ssh user@host`, `telnet host 23`, `serial /dev/ttyUSB0 115200`,
-    /// `rdp host`, `vnc host`, or empty for a local shell.
     fn parse(line: &str) -> Self {
         let line = line.trim();
         if line.is_empty() {
@@ -162,20 +154,22 @@ impl SessionSpec {
 struct AppState {
     window: adw::ApplicationWindow,
     tabs: adw::TabView,
-    /// The terminal that last had the keyboard; presets and file actions go
-    /// there.
     active: RefCell<Option<Rc<TerminalPane>>>,
     config: RefCell<Config>,
+    servers_row: gtk::Box,
     preset_row: gtk::Box,
     group_dd: gtk::DropDown,
-    file_list: gtk::ListBox,
-    path_label: gtk::Label,
+    local_list: gtk::ListBox,
+    remote_list: gtk::ListBox,
+    local_path: gtk::Label,
+    remote_path: gtk::Label,
+    local_cwd: RefCell<String>,
     remote_cwd: RefCell<String>,
     transfer_tx: mpsc::Sender<String>,
 }
 
 struct TerminalPane {
-    root: gtk::ScrolledWindow,
+    root: gtk::Overlay,
     terminal: vte4::Terminal,
     spec: SessionSpec,
 }
@@ -188,16 +182,31 @@ impl TerminalPane {
         terminal.set_scrollback_lines(10_000);
         terminal.set_cursor_blink_mode(vte4::CursorBlinkMode::On);
 
-        let root = gtk::ScrolledWindow::builder()
+        let scroller = gtk::ScrolledWindow::builder()
             .child(&terminal)
             .hexpand(true)
             .vexpand(true)
             .build();
+        let close = gtk::Button::from_icon_name("window-close-symbolic");
+        close.add_css_class("circular");
+        close.add_css_class("flat");
+        close.set_halign(gtk::Align::End);
+        close.set_valign(gtk::Align::Start);
+        close.set_margin_top(6);
+        close.set_margin_end(6);
+        close.set_tooltip_text(Some("关闭分屏"));
+        let root = gtk::Overlay::builder().child(&scroller).build();
+        root.add_overlay(&close);
 
         let pane = Rc::new(Self {
             root,
             terminal,
             spec,
+        });
+
+        close.connect_clicked({
+            let root = pane.root.clone();
+            move |_| close_pane(&root)
         });
 
         let focus = gtk::EventControllerFocus::new();
@@ -243,92 +252,140 @@ fn main() -> glib::ExitCode {
     app.run()
 }
 
+fn alert(window: &adw::ApplicationWindow, heading: &str, body: &str) {
+    let dialog = adw::AlertDialog::new(Some(heading), Some(body));
+    dialog.add_response("close", "关闭");
+    dialog.set_close_response("close");
+    dialog.present(Some(window));
+}
+
 fn build_ui(app: &adw::Application) {
     let header = adw::HeaderBar::new();
-    let title = adw::WindowTitle::new("TermDeck", "");
-    header.set_title_widget(Some(&title));
+    header.set_title_widget(Some(&adw::WindowTitle::new("TermDeck", "")));
 
     let new_button = gtk::Button::from_icon_name("tab-new-symbolic");
     new_button.set_tooltip_text(Some("新会话"));
     header.pack_start(&new_button);
 
-    let split_h = gtk::Button::from_icon_name("view-dual-symbolic");
-    split_h.set_tooltip_text(Some("左右分屏"));
-    header.pack_end(&split_h);
+    let settings_button = gtk::Button::from_icon_name("emblem-system-symbolic");
+    settings_button.set_tooltip_text(Some("设置"));
+    header.pack_end(&settings_button);
 
     let split_v = gtk::Button::from_icon_name("view-grid-symbolic");
     split_v.set_tooltip_text(Some("上下分屏"));
     header.pack_end(&split_v);
+
+    let split_h = gtk::Button::from_icon_name("view-dual-symbolic");
+    split_h.set_tooltip_text(Some("左右分屏"));
+    header.pack_end(&split_h);
 
     let tabs = adw::TabView::new();
     tabs.set_vexpand(true);
     let tab_bar = adw::TabBar::new();
     tab_bar.set_view(Some(&tabs));
 
-    // Left dock: a path header with upload/refresh, then the listing.
-    let path_label = gtk::Label::new(Some("本地 · ~"));
-    path_label.set_xalign(0.0);
-    path_label.set_hexpand(true);
-    path_label.set_ellipsize(gtk::pango::EllipsizeMode::Start);
-
-    let upload_button = gtk::Button::from_icon_name("document-send-symbolic");
-    upload_button.set_tooltip_text(Some("上传到远程目录"));
-    upload_button.add_css_class("flat");
-
-    let refresh_button = gtk::Button::from_icon_name("view-refresh-symbolic");
-    refresh_button.set_tooltip_text(Some("刷新"));
-    refresh_button.add_css_class("flat");
-
-    let dock_header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    dock_header.set_margin_start(10);
-    dock_header.set_margin_end(6);
-    dock_header.set_margin_top(6);
-    dock_header.set_margin_bottom(6);
-    dock_header.append(&path_label);
-    dock_header.append(&upload_button);
-    dock_header.append(&refresh_button);
-
-    let file_list = gtk::ListBox::new();
-    file_list.add_css_class("navigation-sidebar");
-    file_list.set_activate_on_single_click(false);
-    let file_scroller = gtk::ScrolledWindow::builder()
-        .child(&file_list)
-        .vexpand(true)
-        .build();
-
-    let dock = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    dock.append(&dock_header);
-    dock.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    dock.append(&file_scroller);
+    let servers_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    servers_row.set_margin_start(8);
+    servers_row.set_margin_end(8);
+    servers_row.set_margin_top(4);
+    servers_row.set_margin_bottom(4);
+    let servers_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    servers_bar.add_css_class("toolbar");
+    servers_bar.append(&gtk::Label::new(Some("服务器")));
+    servers_bar.append(
+        &gtk::ScrolledWindow::builder()
+            .child(&servers_row)
+            .vscrollbar_policy(gtk::PolicyType::Never)
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
+            .hexpand(true)
+            .build(),
+    );
 
     let tabs_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
     tabs_box.append(&tab_bar);
     tabs_box.append(&tabs);
 
+    // Local folder on top, remote below.
+    let local_path = gtk::Label::new(Some("本地"));
+    local_path.set_xalign(0.0);
+    local_path.set_hexpand(true);
+    local_path.set_ellipsize(gtk::pango::EllipsizeMode::Start);
+    let local_refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
+    local_refresh.add_css_class("flat");
+    local_refresh.set_tooltip_text(Some("刷新本地目录"));
+    let local_header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    local_header.set_margin_start(10);
+    local_header.set_margin_end(6);
+    local_header.set_margin_top(5);
+    local_header.set_margin_bottom(5);
+    local_header.append(&local_path);
+    local_header.append(&local_refresh);
+
+    let local_list = gtk::ListBox::new();
+    local_list.add_css_class("navigation-sidebar");
+    local_list.set_activate_on_single_click(false);
+    let local_scroller = gtk::ScrolledWindow::builder()
+        .child(&local_list)
+        .vexpand(true)
+        .build();
+
+    let remote_path = gtk::Label::new(Some("远程（连接 SSH 后显示）"));
+    remote_path.set_xalign(0.0);
+    remote_path.set_hexpand(true);
+    remote_path.set_ellipsize(gtk::pango::EllipsizeMode::Start);
+    let remote_refresh = gtk::Button::from_icon_name("view-refresh-symbolic");
+    remote_refresh.add_css_class("flat");
+    remote_refresh.set_tooltip_text(Some("刷新远程目录"));
+    let upload_button = gtk::Button::from_icon_name("document-send-symbolic");
+    upload_button.add_css_class("flat");
+    upload_button.set_tooltip_text(Some("上传文件到远程目录"));
+    let remote_header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    remote_header.set_margin_start(10);
+    remote_header.set_margin_end(6);
+    remote_header.set_margin_top(5);
+    remote_header.set_margin_bottom(5);
+    remote_header.append(&remote_path);
+    remote_header.append(&upload_button);
+    remote_header.append(&remote_refresh);
+
+    let remote_list = gtk::ListBox::new();
+    remote_list.add_css_class("navigation-sidebar");
+    remote_list.set_activate_on_single_click(false);
+    let remote_scroller = gtk::ScrolledWindow::builder()
+        .child(&remote_list)
+        .vexpand(true)
+        .build();
+
+    let dock = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    dock.append(&local_header);
+    dock.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    dock.append(&local_scroller);
+    dock.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    dock.append(&remote_header);
+    dock.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    dock.append(&remote_scroller);
+
     let terminal_area = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
         .start_child(&dock)
         .end_child(&tabs_box)
-        .position(310)
+        .position(320)
         .resize_start_child(false)
         .shrink_start_child(false)
         .build();
 
-    // The preset bar: a group selector, then that group's buttons.
     let group_dd = gtk::DropDown::from_strings(&["通用"]);
     let preset_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     preset_row.set_margin_start(8);
     preset_row.set_margin_end(8);
     preset_row.set_margin_top(6);
     preset_row.set_margin_bottom(6);
-
     let preset_scroller = gtk::ScrolledWindow::builder()
         .child(&preset_row)
         .vscrollbar_policy(gtk::PolicyType::Never)
         .hscrollbar_policy(gtk::PolicyType::Automatic)
         .hexpand(true)
         .build();
-
     let preset_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     preset_bar.add_css_class("toolbar");
     preset_bar.append(&group_dd);
@@ -336,6 +393,7 @@ fn build_ui(app: &adw::Application) {
     preset_bar.append(&preset_scroller);
 
     let right = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    right.append(&servers_bar);
     right.append(&terminal_area);
     right.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     right.append(&preset_bar);
@@ -353,28 +411,28 @@ fn build_ui(app: &adw::Application) {
         .build();
 
     let (transfer_tx, transfer_rx) = mpsc::channel::<String>();
-
     let state = Rc::new(AppState {
         window: window.clone(),
         tabs: tabs.clone(),
         active: RefCell::new(None),
         config: RefCell::new(config::load()),
+        servers_row: servers_row.clone(),
         preset_row: preset_row.clone(),
         group_dd: group_dd.clone(),
-        file_list: file_list.clone(),
-        path_label: path_label.clone(),
+        local_list: local_list.clone(),
+        remote_list: remote_list.clone(),
+        local_path: local_path.clone(),
+        remote_path: remote_path.clone(),
+        local_cwd: RefCell::new(glib::home_dir().to_string_lossy().to_string()),
         remote_cwd: RefCell::new(".".into()),
         transfer_tx,
     });
 
-    // Show transfer results without blocking the UI thread.
     glib::timeout_add_local(Duration::from_millis(200), {
         let window = window.clone();
         move || {
             while let Ok(message) = transfer_rx.try_recv() {
-                let dialog =
-                    adw::AlertDialog::new(Some("传输完成"), Some(message.as_str()));
-                dialog.present(Some(&window));
+                alert(&window, "传输完成", &message);
             }
             glib::ControlFlow::Continue
         }
@@ -384,6 +442,10 @@ fn build_ui(app: &adw::Application) {
         let state = Rc::clone(&state);
         move |_| new_session(&state)
     });
+    settings_button.connect_clicked({
+        let state = Rc::clone(&state);
+        move |_| open_settings(&state)
+    });
     split_h.connect_clicked({
         let state = Rc::clone(&state);
         move |_| split_active(&state, gtk::Orientation::Horizontal)
@@ -392,13 +454,41 @@ fn build_ui(app: &adw::Application) {
         let state = Rc::clone(&state);
         move |_| split_active(&state, gtk::Orientation::Vertical)
     });
-    refresh_button.connect_clicked({
+    local_refresh.connect_clicked({
         let state = Rc::clone(&state);
-        move |_| refresh_panel(&state)
+        move |_| show_local(&state)
+    });
+    remote_refresh.connect_clicked({
+        let state = Rc::clone(&state);
+        move |_| {
+            refresh_remote(&state);
+        }
     });
     upload_button.connect_clicked({
         let state = Rc::clone(&state);
         move |_| upload_to_remote(&state)
+    });
+
+    // Drag a local file onto the remote list to upload, a remote file onto
+    // the local list to download.
+    attach_drop(&remote_list, {
+        let state = Rc::clone(&state);
+        move |payload| {
+            if let Some(path) = payload.strip_prefix("local:") {
+                let remote = state.remote_cwd.borrow().clone();
+                upload_file(&state, path, &remote);
+            }
+        }
+    });
+    attach_drop(&local_list, {
+        let state = Rc::clone(&state);
+        move |payload| {
+            if let Some(path) = payload.strip_prefix("remote:") {
+                if let Some((control, dest)) = ssh_endpoint(&state) {
+                    download(&state, &control, &dest, path);
+                }
+            }
+        }
     });
 
     fill_groups(&state);
@@ -407,12 +497,14 @@ fn build_ui(app: &adw::Application) {
         move |_| show_group(&state)
     });
     show_group(&state);
+    fill_servers(&state);
 
     tabs.connect_selected_page_notify({
         let state = Rc::clone(&state);
         move |_| {
             *state.remote_cwd.borrow_mut() = ".".into();
             schedule_refresh(&state);
+            retry_remote(&state, 12);
         }
     });
 
@@ -422,7 +514,10 @@ fn build_ui(app: &adw::Application) {
 
 fn schedule_refresh(state: &Rc<AppState>) {
     let state = Rc::clone(state);
-    glib::idle_add_local_once(move || refresh_panel(&state));
+    glib::idle_add_local_once(move || {
+        show_local(&state);
+        refresh_remote(&state);
+    });
 }
 
 fn shell_quote(path: &str) -> String {
@@ -435,12 +530,7 @@ fn clear_list(list: &gtk::ListBox) {
     }
 }
 
-fn add_row(
-    state: &Rc<AppState>,
-    name: &str,
-    is_dir: bool,
-    action: Option<Box<dyn Fn() + 'static>>,
-) {
+fn row_with_icon(name: &str, is_dir: bool) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     line.set_margin_start(10);
@@ -457,11 +547,55 @@ fn add_row(
     label.set_ellipsize(gtk::pango::EllipsizeMode::End);
     line.append(&label);
     row.set_child(Some(&line));
-    if let Some(action) = action {
-        row.set_activatable(true);
-        row.connect_activate(move |_| action());
+    row
+}
+
+fn attach_menu(row: &gtk::ListBoxRow, items: Vec<(&str, Box<dyn Fn()>)>) {
+    let popover = gtk::Popover::new();
+    let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    for (label, action) in items {
+        let button = gtk::Button::with_label(label);
+        button.add_css_class("flat");
+        let popover = popover.clone();
+        button.connect_clicked(move |_| {
+            popover.popdown();
+            action();
+        });
+        box_.append(&button);
     }
-    state.file_list.append(&row);
+    popover.set_child(Some(&box_));
+    popover.set_parent(row);
+    let gesture = gtk::GestureClick::new();
+    gesture.set_button(3);
+    let popover = popover.clone();
+    gesture.connect_pressed(move |_, _, x, y| {
+        let rect = gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+        popover.set_pointing_to(Some(&rect));
+        popover.popup();
+    });
+    row.add_controller(gesture);
+}
+
+fn attach_drag(row: &gtk::ListBoxRow, payload: String) {
+    let source = gtk::DragSource::new();
+    source.set_actions(gdk::DragAction::COPY);
+    source.connect_prepare(move |_, _, _| {
+        Some(gdk::ContentProvider::for_value(&payload.to_value()))
+    });
+    row.add_controller(source);
+}
+
+fn attach_drop(list: &gtk::ListBox, handler: impl Fn(String) + 'static) {
+    let target = gtk::DropTarget::new(glib::types::Type::STRING, gdk::DragAction::COPY);
+    target.connect_drop(move |_, value, _, _| {
+        if let Ok(text) = value.get::<String>() {
+            handler(text);
+            true
+        } else {
+            false
+        }
+    });
+    list.add_controller(target);
 }
 
 fn active_kind(state: &Rc<AppState>) -> Option<Kind> {
@@ -472,22 +606,33 @@ fn active_kind(state: &Rc<AppState>) -> Option<Kind> {
         .map(|pane| pane.spec.kind.clone())
 }
 
-fn refresh_panel(state: &Rc<AppState>) {
-    clear_list(&state.file_list);
+fn ssh_endpoint(state: &Rc<AppState>) -> Option<(String, String)> {
     match active_kind(state) {
-        Some(Kind::Ssh { control, dest }) => show_remote(state, &control, &dest),
-        _ => show_local(state),
+        Some(Kind::Ssh { control, dest }) => Some((control, dest)),
+        _ => None,
     }
 }
 
 fn show_local(state: &Rc<AppState>) {
-    state.path_label.set_text("本地 · ~");
-    let home = glib::home_dir();
-    let mut entries: Vec<_> = std::fs::read_dir(&home)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .collect();
+    clear_list(&state.local_list);
+    let cwd = state.local_cwd.borrow().clone();
+    state.local_path.set_text(&format!("本地 · {cwd}"));
+
+    if cwd != "/" {
+        let row = row_with_icon("..", true);
+        let row_state = Rc::clone(state);
+        row.set_activatable(true);
+        row.connect_activate(move |_| {
+            let current = row_state.local_cwd.borrow().clone();
+            if let Some(parent) = std::path::Path::new(&current).parent() {
+                *row_state.local_cwd.borrow_mut() = parent.to_string_lossy().to_string();
+                show_local(&row_state);
+            }
+        });
+        state.local_list.append(&row);
+    }
+
+    let mut entries: Vec<_> = std::fs::read_dir(&cwd).into_iter().flatten().flatten().collect();
     entries.sort_by_key(|entry| {
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
         (!is_dir, entry.file_name())
@@ -497,81 +642,147 @@ fn show_local(state: &Rc<AppState>) {
         if name.starts_with('.') {
             continue;
         }
+        let path = entry.path();
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        let action = if is_dir {
+        let row = row_with_icon(&name, is_dir);
+        if is_dir {
             let state = Rc::clone(state);
-            let path = entry.path().to_string_lossy().to_string();
-            Some(Box::new(move || {
-                if let Some(pane) = state.active.borrow().clone() {
-                    pane.terminal
-                        .feed_child(format!("cd {} && ls\n", shell_quote(&path)).as_bytes());
-                }
-            }) as Box<dyn Fn()>)
-        } else {
-            None
-        };
-        add_row(state, &name, is_dir, action);
+            let path = path.to_string_lossy().to_string();
+            row.set_activatable(true);
+            row.connect_activate(move |_| {
+                *state.local_cwd.borrow_mut() = path.clone();
+                show_local(&state);
+            });
+        } else if ssh_endpoint(state).is_some() {
+            let path = path.to_string_lossy().to_string();
+            let upload_path = path.clone();
+            attach_menu(
+                &row,
+                vec![(
+                    "上传到远程目录",
+                    Box::new({
+                        let state = Rc::clone(state);
+                        move || upload_path_now(&state, &upload_path)
+                    }),
+                )],
+            );
+            attach_drag(&row, format!("local:{path}"));
+        }
+        state.local_list.append(&row);
     }
 }
 
-fn show_remote(state: &Rc<AppState>, control: &str, dest: &str) {
+fn refresh_remote(state: &Rc<AppState>) -> bool {
+    clear_list(&state.remote_list);
+    let Some((control, dest)) = ssh_endpoint(state) else {
+        state.remote_path.set_text("远程（连接 SSH 后显示）");
+        let row = row_with_icon("当前会话不是 SSH", false);
+        state.remote_list.append(&row);
+        return false;
+    };
     let cwd = state.remote_cwd.borrow().clone();
-    state.path_label.set_text(&format!("远程 · {cwd}"));
+    state.remote_path.set_text(&format!("远程 · {cwd}"));
     let command = format!("cd -- {} && ls -1p", shell_quote(&cwd));
     let output = std::process::Command::new("ssh")
-        .args(["-S", control, "-T", dest, "--", &command])
+        .args(["-S", &control, "-T", &dest, "--", &command])
         .output();
 
-    match output {
-        Ok(output) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                let line = line.trim_end();
-                if line.is_empty() || line == "./" || line == "../" {
-                    continue;
-                }
-                let is_dir = line.ends_with('/');
-                let name = line.trim_end_matches('/').to_string();
-                let action: Option<Box<dyn Fn()>> = if is_dir {
-                    let state = Rc::clone(state);
-                    let control = control.to_string();
-                    let dest = dest.to_string();
-                    let path = if cwd == "." {
-                        format!("./{name}")
-                    } else {
-                        format!("{}/{}", cwd.trim_end_matches('/'), name)
-                    };
-                    Some(Box::new(move || {
-                        *state.remote_cwd.borrow_mut() = path.clone();
-                        show_remote(&state, &control, &dest);
-                    }))
-                } else {
-                    let state = Rc::clone(state);
-                    let control = control.to_string();
-                    let dest = dest.to_string();
-                    let path = if cwd == "." {
-                        format!("./{name}")
-                    } else {
-                        format!("{}/{}", cwd.trim_end_matches('/'), name)
-                    };
-                    Some(Box::new(move || {
-                        download(&state, &control, &dest, &path);
-                    }))
-                };
-                add_row(state, &name, is_dir, action);
-            }
-        }
+    let output = match output {
+        Ok(output) if output.status.success() => output,
         Ok(output) => {
             let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            add_row(
-                state,
-                &format!("无法列出远程目录：{message}"),
-                false,
-                None,
-            );
+            let label = gtk::Label::new(Some(&format!("等待 ssh 登录完成… {message}")));
+            label.add_css_class("dim-label");
+            label.set_xalign(0.0);
+            label.set_margin_start(10);
+            label.set_margin_end(10);
+            let row = gtk::ListBoxRow::new();
+            row.set_child(Some(&label));
+            state.remote_list.append(&row);
+            return false;
         }
-        Err(err) => add_row(state, &format!("无法运行 ssh：{err}"), false, None),
+        Err(err) => {
+            let row = row_with_icon(&format!("无法运行 ssh：{err}"), false);
+            state.remote_list.append(&row);
+            return false;
+        }
+    };
+
+    if cwd != "." {
+        let row = row_with_icon("..", true);
+        let row_state = Rc::clone(state);
+        row.set_activatable(true);
+        row.connect_activate(move |_| {
+            let current = row_state.remote_cwd.borrow().clone();
+            let parent = match current.rsplit_once('/') {
+                Some((parent, _)) if !parent.is_empty() => parent.to_string(),
+                _ => ".".to_string(),
+            };
+            *row_state.remote_cwd.borrow_mut() = parent;
+            refresh_remote(&row_state);
+        });
+        state.remote_list.append(&row);
     }
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.is_empty() || line == "./" || line == "../" {
+            continue;
+        }
+        let is_dir = line.ends_with('/');
+        let name = line.trim_end_matches('/').to_string();
+        let path = if cwd == "." {
+            format!("./{name}")
+        } else {
+            format!("{}/{}", cwd.trim_end_matches('/'), name)
+        };
+        let row = row_with_icon(&name, is_dir);
+        if is_dir {
+            let state = Rc::clone(state);
+            let path = path.clone();
+            row.set_activatable(true);
+            row.connect_activate(move |_| {
+                *state.remote_cwd.borrow_mut() = path.clone();
+                refresh_remote(&state);
+            });
+        } else {
+            let menu_state = Rc::clone(state);
+            let menu_control = control.clone();
+            let menu_dest = dest.clone();
+            let menu_path = path.clone();
+            attach_menu(
+                &row,
+                vec![(
+                    "下载到 ~/Downloads",
+                    Box::new(move || {
+                        download(&menu_state, &menu_control, &menu_dest, &menu_path)
+                    }),
+                )],
+            );
+            row.set_activatable(true);
+            let row_state = Rc::clone(state);
+            let row_control = control.clone();
+            let row_dest = dest.clone();
+            let path3 = path.clone();
+            row.connect_activate(move |_| {
+                download(&row_state, &row_control, &row_dest, &path3);
+            });
+            attach_drag(&row, format!("remote:{path}"));
+        }
+        state.remote_list.append(&row);
+    }
+    true
+}
+
+fn retry_remote(state: &Rc<AppState>, left: u32) {
+    let state = Rc::clone(state);
+    glib::timeout_add_local_once(Duration::from_millis(700), move || {
+        let ready = matches!(active_kind(&state), Some(Kind::Ssh { .. })) && refresh_remote(&state);
+        if !ready && left > 1 {
+            retry_remote(&state, left - 1);
+        }
+    });
 }
 
 fn download(state: &Rc<AppState>, control: &str, dest: &str, remote_path: &str) {
@@ -588,9 +799,7 @@ fn download(state: &Rc<AppState>, control: &str, dest: &str, remote_path: &str) 
             .arg(&target_dir)
             .output();
         let message = match result {
-            Ok(output) if output.status.success() => {
-                format!("已下载到 {}", target_dir.display())
-            }
+            Ok(output) if output.status.success() => format!("已下载到 {}", target_dir.display()),
             Ok(output) => format!(
                 "下载失败：{}",
                 String::from_utf8_lossy(&output.stderr).trim()
@@ -601,63 +810,82 @@ fn download(state: &Rc<AppState>, control: &str, dest: &str, remote_path: &str) 
     });
 }
 
-fn upload_to_remote(state: &Rc<AppState>) {
-    let Some(Kind::Ssh { control, dest }) = active_kind(state) else {
-        let dialog = adw::AlertDialog::new(
-            Some("上传"),
-            Some("当前会话不是 SSH，文件面板没有远程目录。"),
-        );
-        dialog.present(Some(&state.window));
+fn upload_file(state: &Rc<AppState>, local_path: &str, remote_dir: &str) {
+    let Some((control, dest)) = ssh_endpoint(state) else {
         return;
     };
-    let cwd = state.remote_cwd.borrow().clone();
-    let dialog = gtk::FileDialog::builder().title("上传到远程目录").build();
+    let tx = state.transfer_tx.clone();
+    let local = local_path.to_string();
+    let remote = remote_dir.to_string();
+    std::thread::spawn(move || {
+        let result = std::process::Command::new("scp")
+            .arg("-o")
+            .arg(format!("ControlPath={control}"))
+            .arg(&local)
+            .arg(format!("{dest}:{}/", shell_quote(&remote)))
+            .output();
+        let message = match result {
+            Ok(output) if output.status.success() => format!("已上传 {local}"),
+            Ok(output) => format!(
+                "上传失败：{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(err) => format!("上传失败：{err}"),
+        };
+        let _ = tx.send(message);
+    });
+}
+
+fn upload_path_now(state: &Rc<AppState>, local_path: &str) {
+    let remote = state.remote_cwd.borrow().clone();
+    upload_file(state, local_path, &remote);
+}
+
+fn upload_to_remote(state: &Rc<AppState>) {
+    if ssh_endpoint(state).is_none() {
+        alert(&state.window, "上传", "当前会话不是 SSH，文件面板没有远程目录。");
+        return;
+    }
     let window = state.window.clone();
     let state = Rc::clone(state);
-    dialog.open(
-        Some(&window),
-        None::<&gio::Cancellable>,
-        move |result| {
-            let Ok(file) = result else { return };
-            let Some(path) = file.path() else { return };
-            let tx = state.transfer_tx.clone();
-            let remote_dir = if cwd == "." {
-                ".".to_string()
-            } else {
-                cwd.clone()
-            };
-            let control = control.clone();
-            let dest = dest.clone();
-            std::thread::spawn(move || {
-                let result = std::process::Command::new("scp")
-                    .arg("-o")
-                    .arg(format!("ControlPath={control}"))
-                    .arg(&path)
-                    .arg(format!("{dest}:{}/", shell_quote(&remote_dir)))
-                    .output();
-                let message = match result {
-                    Ok(output) if output.status.success() => {
-                        format!("已上传 {}", path.display())
-                    }
-                    Ok(output) => format!(
-                        "上传失败：{}",
-                        String::from_utf8_lossy(&output.stderr).trim()
-                    ),
-                    Err(err) => format!("上传失败：{err}"),
-                };
-                let _ = tx.send(message);
-            });
-        },
-    );
+    let dialog = gtk::FileDialog::builder().title("上传到远程目录").build();
+    dialog.open(Some(&window), None::<&gio::Cancellable>, move |result| {
+        let Ok(file) = result else { return };
+        let Some(path) = file.path() else { return };
+        let remote = state.remote_cwd.borrow().clone();
+        upload_file(&state, &path.to_string_lossy(), &remote);
+    });
+}
+
+fn fill_servers(state: &Rc<AppState>) {
+    while let Some(child) = state.servers_row.first_child() {
+        state.servers_row.remove(&child);
+    }
+    let config = state.config.borrow();
+    if config.servers.is_empty() {
+        let label = gtk::Label::new(Some("还没有服务器，点右上角设置添加"));
+        label.add_css_class("dim-label");
+        state.servers_row.append(&label);
+        return;
+    }
+    for server in &config.servers {
+        let button = gtk::Button::with_label(&server.name);
+        button.set_tooltip_text(Some(&server.target));
+        button.add_css_class("pill");
+        let btn_state = Rc::clone(state);
+        let target = server.target.clone();
+        button.connect_clicked(move |_| {
+            let spec = SessionSpec::parse(&format!("ssh {target}"));
+            open_tab(&btn_state, spec);
+            retry_remote(&btn_state, 20);
+        });
+        state.servers_row.append(&button);
+    }
 }
 
 fn fill_groups(state: &Rc<AppState>) {
     let config = state.config.borrow();
-    let names: Vec<&str> = config
-        .groups
-        .iter()
-        .map(|group| group.name.as_str())
-        .collect();
+    let names: Vec<&str> = config.groups.iter().map(|group| group.name.as_str()).collect();
     let model = gtk::StringList::new(&names);
     state.group_dd.set_model(Some(&model));
     state.group_dd.set_selected(0);
@@ -665,10 +893,7 @@ fn fill_groups(state: &Rc<AppState>) {
 
 fn selected_group(state: &Rc<AppState>) -> Option<Group> {
     let config = state.config.borrow();
-    config
-        .groups
-        .get(state.group_dd.selected() as usize)
-        .cloned()
+    config.groups.get(state.group_dd.selected() as usize).cloned()
 }
 
 fn show_group(state: &Rc<AppState>) {
@@ -686,8 +911,7 @@ fn show_group(state: &Rc<AppState>) {
         let command = preset.command.clone();
         button.connect_clicked(move |_| {
             if let Some(pane) = pane_state.active.borrow().clone() {
-                pane.terminal
-                    .feed_child(format!("{command}\n").as_bytes());
+                pane.terminal.feed_child(format!("{command}\n").as_bytes());
                 pane.terminal.grab_focus();
             }
         });
@@ -696,9 +920,8 @@ fn show_group(state: &Rc<AppState>) {
 }
 
 fn open_tab(state: &Rc<AppState>, spec: SessionSpec) {
+    let is_ssh = matches!(spec.kind, Kind::Ssh { .. });
     let pane = TerminalPane::new(spec.clone(), state);
-    // The tab's child is always a one-child box: splitting replaces that
-    // child with a paned, so the parent type stays predictable.
     let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
     holder.append(&pane.root);
     let page = state.tabs.append(&holder);
@@ -707,6 +930,35 @@ fn open_tab(state: &Rc<AppState>, spec: SessionSpec) {
     *state.active.borrow_mut() = Some(pane.clone());
     pane.terminal.grab_focus();
     schedule_refresh(state);
+    if is_ssh {
+        retry_remote(state, 20);
+    }
+}
+
+fn close_pane(root: &gtk::Overlay) {
+    let Some(parent) = root.parent() else { return };
+    let Some(paned) = parent.downcast_ref::<gtk::Paned>() else {
+        return;
+    };
+    let target: gtk::Widget = root.clone().upcast();
+    let sibling = if paned.start_child().as_ref() == Some(&target) {
+        paned.end_child()
+    } else {
+        paned.start_child()
+    };
+    let Some(sibling) = sibling else { return };
+    let Some(grand) = paned.parent() else { return };
+    let paned_widget: gtk::Widget = paned.clone().upcast();
+    if let Some(outer) = grand.downcast_ref::<gtk::Paned>() {
+        if outer.start_child().as_ref() == Some(&paned_widget) {
+            outer.set_start_child(Some(&sibling));
+        } else {
+            outer.set_end_child(Some(&sibling));
+        }
+    } else if let Some(holder) = grand.downcast_ref::<gtk::Box>() {
+        holder.remove(paned);
+        holder.append(&sibling);
+    }
 }
 
 fn split_active(state: &Rc<AppState>, orientation: gtk::Orientation) {
@@ -720,9 +972,7 @@ fn split_active(state: &Rc<AppState>, orientation: gtk::Orientation) {
         .resize_end_child(true)
         .build();
 
-    let Some(parent) = pane.root.parent() else {
-        return;
-    };
+    let Some(parent) = pane.root.parent() else { return };
     if let Some(holder) = parent.downcast_ref::<gtk::Box>() {
         holder.remove(&pane.root);
         holder.append(&paned);
@@ -755,11 +1005,11 @@ fn launch_external(kind: &Kind, window: &adw::ApplicationWindow) {
         _ => return,
     };
     if let Err(err) = std::process::Command::new(program).args(&args).spawn() {
-        let dialog = adw::AlertDialog::new(
-            Some("无法打开远程桌面"),
-            Some(format!("启动 {program} 失败：{err}\n请先安装对应的客户端。").as_str()),
+        alert(
+            window,
+            "无法打开远程桌面",
+            &format!("启动 {program} 失败：{err}\n请先安装对应的客户端。"),
         );
-        dialog.present(Some(window));
     }
 }
 
@@ -768,23 +1018,17 @@ fn new_session(state: &Rc<AppState>) {
     entry.set_placeholder_text(Some(
         "ssh user@host / telnet host 23 / serial /dev/ttyUSB0 115200 / rdp host / vnc host（留空为本地）",
     ));
-
     let box_ = gtk::Box::new(gtk::Orientation::Vertical, 12);
     box_.set_margin_top(12);
     box_.set_margin_bottom(12);
     box_.set_margin_start(12);
     box_.set_margin_end(12);
     box_.append(&entry);
-
     let connect = gtk::Button::with_label("连接");
     connect.add_css_class("suggested-action");
     connect.set_halign(gtk::Align::End);
     box_.append(&connect);
-
-    let dialog = adw::Dialog::builder()
-        .title("新会话")
-        .child(&box_)
-        .build();
+    let dialog = adw::Dialog::builder().title("新会话").child(&box_).build();
 
     let do_connect = {
         let state = Rc::clone(state);
@@ -793,9 +1037,7 @@ fn new_session(state: &Rc<AppState>) {
         move || {
             let spec = SessionSpec::parse(&entry.text());
             match &spec.kind {
-                Kind::Rdp(_) | Kind::Vnc(_) => {
-                    launch_external(&spec.kind, &state.window);
-                }
+                Kind::Rdp(_) | Kind::Vnc(_) => launch_external(&spec.kind, &state.window),
                 _ => open_tab(&state, spec),
             }
             dialog.close();
@@ -808,6 +1050,304 @@ fn new_session(state: &Rc<AppState>) {
     entry.connect_activate({
         let do_connect = do_connect.clone();
         move |_| do_connect()
+    });
+    dialog.present(Some(&state.window));
+}
+
+// ---- Settings: servers and preset command groups ----
+
+fn row_parts(row: &gtk::ListBoxRow) -> Vec<gtk::Entry> {
+    let mut entries = Vec::new();
+    let Some(child) = row.child() else { return entries };
+    let Ok(line) = child.downcast::<gtk::Box>() else {
+        return entries;
+    };
+    let mut widget = line.first_child();
+    while let Some(current) = widget {
+        if let Ok(entry) = current.clone().downcast::<gtk::Entry>() {
+            entries.push(entry);
+        }
+        widget = current.next_sibling();
+    }
+    entries
+}
+
+fn add_server_row(list: &gtk::ListBox, name: &str, target: &str) {
+    let row = gtk::ListBoxRow::new();
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    line.set_margin_start(6);
+    line.set_margin_end(6);
+    line.set_margin_top(4);
+    line.set_margin_bottom(4);
+    let name_entry = gtk::Entry::new();
+    name_entry.set_text(name);
+    name_entry.set_placeholder_text(Some("名称"));
+    name_entry.set_width_chars(12);
+    let target_entry = gtk::Entry::new();
+    target_entry.set_text(target);
+    target_entry.set_placeholder_text(Some("user@host 或 -p 22 user@host"));
+    target_entry.set_hexpand(true);
+    let remove = gtk::Button::from_icon_name("user-trash-symbolic");
+    remove.add_css_class("flat");
+    remove.set_tooltip_text(Some("删除"));
+    let row_clone = row.clone();
+    let list_clone = list.clone();
+    remove.connect_clicked(move |_| {
+        list_clone.remove(&row_clone);
+    });
+    line.append(&name_entry);
+    line.append(&target_entry);
+    line.append(&remove);
+    row.set_child(Some(&line));
+    list.append(&row);
+}
+
+fn add_command_row(list: &gtk::ListBox, label: &str, command: &str) {
+    let row = gtk::ListBoxRow::new();
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    line.set_margin_start(6);
+    line.set_margin_end(6);
+    line.set_margin_top(4);
+    line.set_margin_bottom(4);
+    let label_entry = gtk::Entry::new();
+    label_entry.set_text(label);
+    label_entry.set_placeholder_text(Some("按钮名称"));
+    label_entry.set_width_chars(10);
+    let command_entry = gtk::Entry::new();
+    command_entry.set_text(command);
+    command_entry.set_placeholder_text(Some("实际发送的命令"));
+    command_entry.set_hexpand(true);
+    let remove = gtk::Button::from_icon_name("user-trash-symbolic");
+    remove.add_css_class("flat");
+    let row_clone = row.clone();
+    let list_clone = list.clone();
+    remove.connect_clicked(move |_| {
+        list_clone.remove(&row_clone);
+    });
+    line.append(&label_entry);
+    line.append(&command_entry);
+    line.append(&remove);
+    row.set_child(Some(&line));
+    list.append(&row);
+}
+
+fn collect_rows(list: &gtk::ListBox) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut index = 0;
+    while let Some(row) = list.row_at_index(index) {
+        let entries = row_parts(&row);
+        if entries.len() >= 2 {
+            out.push((entries[0].text().to_string(), entries[1].text().to_string()));
+        }
+        index += 1;
+    }
+    out
+}
+
+fn open_settings(state: &Rc<AppState>) {
+    let working = Rc::new(RefCell::new(state.config.borrow().clone()));
+
+    let servers_list = gtk::ListBox::new();
+    servers_list.add_css_class("boxed-list");
+    for server in &working.borrow().servers {
+        add_server_row(&servers_list, &server.name, &server.target);
+    }
+
+    let commands_list = gtk::ListBox::new();
+    commands_list.add_css_class("boxed-list");
+    let current_group = Rc::new(Cell::new(0usize));
+    let group_dd = gtk::DropDown::from_strings(&["通用"]);
+
+    let commit_commands = {
+        let working = Rc::clone(&working);
+        let commands_list = commands_list.clone();
+        let current_group = Rc::clone(&current_group);
+        Rc::new(move || {
+            let index = current_group.get();
+            let rows = collect_rows(&commands_list);
+            if let Some(group) = working.borrow_mut().groups.get_mut(index) {
+                group.commands = rows
+                    .into_iter()
+                    .map(|(label, command)| Preset { label, command })
+                    .collect();
+            }
+        })
+    };
+
+    let fill_commands = {
+        let working = Rc::clone(&working);
+        let commands_list = commands_list.clone();
+        move |index: usize| {
+            while let Some(row) = commands_list.row_at_index(0) {
+                commands_list.remove(&row);
+            }
+            if let Some(group) = working.borrow().groups.get(index) {
+                for preset in &group.commands {
+                    add_command_row(&commands_list, &preset.label, &preset.command);
+                }
+            }
+        }
+    };
+
+    let refresh_group_dd = {
+        let working = Rc::clone(&working);
+        let group_dd = group_dd.clone();
+        move || {
+            let names: Vec<String> = working
+                .borrow()
+                .groups
+                .iter()
+                .map(|group| group.name.clone())
+                .collect();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            group_dd.set_model(Some(&gtk::StringList::new(&refs)));
+        }
+    };
+    refresh_group_dd();
+    fill_commands(0);
+
+    let add_server = gtk::Button::with_label("添加服务器");
+    let add_command = gtk::Button::with_label("添加命令");
+    let add_group_entry = gtk::Entry::new();
+    add_group_entry.set_placeholder_text(Some("新分组名称"));
+    let add_group = gtk::Button::with_label("添加分组");
+    let remove_group = gtk::Button::with_label("删除当前分组");
+
+    let servers_title = gtk::Label::new(Some("服务器"));
+    servers_title.set_xalign(0.0);
+    servers_title.add_css_class("heading");
+    let commands_title = gtk::Label::new(Some("预设命令"));
+    commands_title.set_xalign(0.0);
+    commands_title.add_css_class("heading");
+
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+    content.set_margin_start(12);
+    content.set_margin_end(12);
+    content.append(&servers_title);
+    content.append(&servers_list);
+    content.append(&add_server);
+    content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    content.append(&commands_title);
+    let group_line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    group_line.append(&group_dd);
+    group_line.append(&remove_group);
+    content.append(&group_line);
+    content.append(&commands_list);
+    content.append(&add_command);
+    let new_group_line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    new_group_line.append(&add_group_entry);
+    new_group_line.append(&add_group);
+    content.append(&new_group_line);
+
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    buttons.set_halign(gtk::Align::End);
+    let cancel = gtk::Button::with_label("取消");
+    let save = gtk::Button::with_label("保存");
+    save.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&save);
+    content.append(&buttons);
+
+    let scroller = gtk::ScrolledWindow::builder()
+        .child(&content)
+        .vexpand(true)
+        .build();
+    let dialog = adw::Dialog::builder().title("设置").child(&scroller).build();
+
+    add_server.connect_clicked({
+        let servers_list = servers_list.clone();
+        move |_| add_server_row(&servers_list, "", "")
+    });
+    add_command.connect_clicked({
+        let commands_list = commands_list.clone();
+        move |_| add_command_row(&commands_list, "", "")
+    });
+    cancel.connect_clicked({
+        let dialog = dialog.clone();
+        move |_| {
+            dialog.close();
+        }
+    });
+
+    group_dd.connect_selected_notify({
+        let commit_commands = Rc::clone(&commit_commands);
+        let fill_commands = fill_commands.clone();
+        let current_group = Rc::clone(&current_group);
+        move |dd| {
+            commit_commands();
+            current_group.set(dd.selected() as usize);
+            fill_commands(dd.selected() as usize);
+        }
+    });
+
+    add_group.connect_clicked({
+        let working = Rc::clone(&working);
+        let add_group_entry = add_group_entry.clone();
+        let refresh_group_dd = refresh_group_dd.clone();
+        let group_dd = group_dd.clone();
+        let fill_commands = fill_commands.clone();
+        let current_group = Rc::clone(&current_group);
+        move |_| {
+            let name = add_group_entry.text().to_string();
+            if name.is_empty() {
+                return;
+            }
+            working.borrow_mut().groups.push(Group {
+                name,
+                commands: Vec::new(),
+            });
+            refresh_group_dd();
+            let index = working.borrow().groups.len().saturating_sub(1);
+            group_dd.set_selected(index as u32);
+            current_group.set(index);
+            fill_commands(index);
+            add_group_entry.set_text("");
+        }
+    });
+
+    remove_group.connect_clicked({
+        let working = Rc::clone(&working);
+        let refresh_group_dd = refresh_group_dd.clone();
+        let group_dd = group_dd.clone();
+        let fill_commands = fill_commands.clone();
+        let current_group = Rc::clone(&current_group);
+        move |_| {
+            let index = current_group.get();
+            if working.borrow().groups.len() <= 1 {
+                return;
+            }
+            working.borrow_mut().groups.remove(index);
+            let next = working.borrow().groups.len() - 1;
+            refresh_group_dd();
+            group_dd.set_selected(next as u32);
+            current_group.set(next);
+            fill_commands(next);
+        }
+    });
+
+    save.connect_clicked({
+        let state = Rc::clone(state);
+        let working = Rc::clone(&working);
+        let commit_commands = Rc::clone(&commit_commands);
+        let servers_list = servers_list.clone();
+        let dialog = dialog.clone();
+        move |_| {
+            commit_commands();
+            let servers = collect_rows(&servers_list)
+                .into_iter()
+                .filter(|(name, target)| !name.trim().is_empty() || !target.trim().is_empty())
+                .map(|(name, target)| Server { name, target })
+                .collect();
+            working.borrow_mut().servers = servers;
+            config::save(&working.borrow().clone());
+            *state.config.borrow_mut() = working.borrow().clone();
+            fill_servers(&state);
+            fill_groups(&state);
+            show_group(&state);
+            dialog.close();
+        }
     });
 
     dialog.present(Some(&state.window));
