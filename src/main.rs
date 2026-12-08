@@ -928,6 +928,41 @@ fn retry_remote(state: &Rc<AppState>, left: u32) {
 
 fn download(state: &Rc<AppState>, control: &str, dest: &str, remote_path: &str) {
     let target_dir = glib::home_dir().join("Downloads");
+    // scp cannot express a backslash in the remote path, but ssh can read
+    // the file and hand the bytes back.
+    if remote_path.contains('\\') {
+        let tx = state.transfer_tx.clone();
+        let control = control.to_string();
+        let dest = dest.to_string();
+        let remote = remote_path.to_string();
+        let name = remote
+            .rsplit('/')
+            .next()
+            .unwrap_or("download")
+            .to_string();
+        let target = target_dir.join(name);
+        std::thread::spawn(move || {
+            let command = format!("cat -- {}", shell_quote(&remote));
+            let output = std::process::Command::new("ssh")
+                .args(["-S", &control, "-T", &dest, "--", &command])
+                .output();
+            let message = match output {
+                Ok(output) if output.status.success() => {
+                    match std::fs::write(&target, &output.stdout) {
+                        Ok(()) => format!("已下载到 {}", target.display()),
+                        Err(err) => format!("写入失败：{err}"),
+                    }
+                }
+                Ok(output) => format!(
+                    "下载失败：{}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+                Err(err) => format!("下载失败：{err}"),
+            };
+            let _ = tx.send(message);
+        });
+        return;
+    }
     let tx = state.transfer_tx.clone();
     let control = control.to_string();
     let dest = dest.to_string();
@@ -1476,8 +1511,12 @@ fn collect_rows(list: &gtk::ListBox) -> Vec<(String, String)> {
 }
 
 fn apply_styles(state: &Rc<AppState>) {
-    let config = state.config.borrow();
-    let s = (config.scale_percent.clamp(50.0, 150.0)) / 100.0;
+    let scale = state.config.borrow().scale_percent;
+    apply_css(state, scale);
+}
+
+fn apply_css(state: &Rc<AppState>, scale_percent: f64) {
+    let s = (scale_percent.clamp(50.0, 150.0)) / 100.0;
     let css = format!(
         ".pane-toolbar {{ padding: {tp}px 6px; background: alpha(currentColor, 0.04); }}\
          .pane-toolbar button {{ min-height: {bh}px; min-width: {bw}px; padding: {bp}px; }}\
@@ -1641,6 +1680,16 @@ fn open_settings(state: &Rc<AppState>) {
     let dialog = adw::Dialog::builder().title("设置").child(&scroller).build();
     dialog.set_content_width(820);
     dialog.set_content_height(680);
+
+    let original_scale = working.borrow().scale_percent;
+    scale_spin.connect_value_changed({
+        let state = Rc::clone(state);
+        move |spin| apply_css(&state, spin.value())
+    });
+    cancel.connect_clicked({
+        let state = Rc::clone(state);
+        move |_| apply_css(&state, original_scale)
+    });
 
     add_server.connect_clicked({
         let servers_list = servers_list.clone();
