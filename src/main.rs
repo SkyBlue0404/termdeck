@@ -173,6 +173,7 @@ struct AppState {
     remote_path: gtk::Label,
     local_cwd: RefCell<String>,
     remote_cwd: RefCell<String>,
+    follow: Rc<Cell<bool>>,
     transfer_tx: mpsc::Sender<String>,
 }
 
@@ -180,6 +181,7 @@ struct TerminalPane {
     root: gtk::Overlay,
     terminal: vte4::Terminal,
     spec: SessionSpec,
+    pid: Rc<Cell<Option<glib::Pid>>>,
 }
 
 impl TerminalPane {
@@ -210,6 +212,7 @@ impl TerminalPane {
             root,
             terminal,
             spec,
+            pid: Rc::new(Cell::new(None)),
         });
 
         close.connect_clicked({
@@ -244,9 +247,11 @@ impl TerminalPane {
             || {},
             -1,
             None::<&gio::Cancellable>,
-            |result| {
-                if let Err(err) = result {
-                    eprintln!("termdeck: could not start the session: {err}");
+            {
+                let pid = self.pid.clone();
+                move |result| match result {
+                    Ok(child) => pid.set(Some(child)),
+                    Err(err) => eprintln!("termdeck: could not start the session: {err}"),
                 }
             },
         );
@@ -357,6 +362,12 @@ fn build_ui(app: &adw::Application) {
     local_header.set_margin_top(5);
     local_header.set_margin_bottom(5);
     local_header.append(&local_path);
+    let follow_label = gtk::Label::new(Some("跟随终端"));
+    follow_label.add_css_class("dim-label");
+    let follow_switch = gtk::Switch::new();
+    follow_switch.set_tooltip_text(Some("左侧目录跟随当前聚焦终端的路径"));
+    local_header.append(&follow_label);
+    local_header.append(&follow_switch);
     local_header.append(&local_refresh);
 
     let local_list = gtk::ListBox::new();
@@ -484,6 +495,7 @@ fn build_ui(app: &adw::Application) {
         remote_path: remote_path.clone(),
         local_cwd: RefCell::new(glib::home_dir().to_string_lossy().to_string()),
         remote_cwd: RefCell::new(".".into()),
+        follow: Rc::new(Cell::new(false)),
         transfer_tx,
     });
 
@@ -512,6 +524,23 @@ fn build_ui(app: &adw::Application) {
     local_refresh.connect_clicked({
         let state = Rc::clone(&state);
         move |_| show_local(&state)
+    });
+    follow_switch.connect_state_set({
+        let state = Rc::clone(&state);
+        move |_, active| {
+            state.follow.set(active);
+            glib::Propagation::Proceed
+        }
+    });
+
+    // Poll the focused terminal for its directory; VTE tracks it from the
+    // shell's OSC 7, with /proc as the local fallback.
+    glib::timeout_add_local(Duration::from_millis(800), {
+        let state = Rc::clone(&state);
+        move || {
+            poll_follow(&state);
+            glib::ControlFlow::Continue
+        }
     });
     remote_refresh.connect_clicked({
         let state = Rc::clone(&state);
@@ -567,6 +596,44 @@ fn build_ui(app: &adw::Application) {
     window.present();
 }
 
+fn poll_follow(state: &Rc<AppState>) {
+    if !state.follow.get() {
+        return;
+    }
+    let Some(pane) = state.active.borrow().clone() else {
+        return;
+    };
+    let mut local_path = None;
+    let mut remote_path = None;
+    if let Some(uri) = pane.terminal.current_directory_uri() {
+        if let Ok((path, _host)) = glib::filename_from_uri(&uri) {
+            let path = path.to_string_lossy().to_string();
+            match pane.spec.kind {
+                Kind::Ssh { .. } => remote_path = Some(path),
+                _ => local_path = Some(path),
+            }
+        }
+    } else if matches!(pane.spec.kind, Kind::Local) {
+        if let Some(pid) = pane.pid.get() {
+            if let Ok(path) = std::fs::read_link(format!("/proc/{}/cwd", pid.0)) {
+                local_path = Some(path.to_string_lossy().to_string());
+            }
+        }
+    }
+    if let Some(path) = local_path {
+        if *state.local_cwd.borrow() != path {
+            *state.local_cwd.borrow_mut() = path;
+            show_local(state);
+        }
+    }
+    if let Some(path) = remote_path {
+        if *state.remote_cwd.borrow() != path {
+            *state.remote_cwd.borrow_mut() = path;
+            refresh_remote(state);
+        }
+    }
+}
+
 fn schedule_refresh(state: &Rc<AppState>) {
     let state = Rc::clone(state);
     glib::idle_add_local_once(move || {
@@ -619,14 +686,26 @@ fn attach_menu(row: &gtk::ListBoxRow, items: Vec<(&str, Box<dyn Fn()>)>) {
         box_.append(&button);
     }
     popover.set_child(Some(&box_));
-    popover.set_parent(row);
     let gesture = gtk::GestureClick::new();
     gesture.set_button(3);
-    let popover = popover.clone();
+    let menu = popover.clone();
+    let row_for_menu = row.clone();
     gesture.connect_pressed(move |_, _, x, y| {
+        menu.set_parent(&row_for_menu);
         let rect = gdk::Rectangle::new(x as i32, y as i32, 1, 1);
-        popover.set_pointing_to(Some(&rect));
-        popover.popup();
+        menu.set_pointing_to(Some(&rect));
+        menu.popup();
+    });
+    popover.connect_closed(|popover| popover.unparent());
+    row.add_controller(gesture);
+}
+
+fn on_click(row: &gtk::ListBoxRow, action: impl Fn() + 'static) {
+    let gesture = gtk::GestureClick::new();
+    gesture.set_button(1);
+    gesture.connect_released(move |gesture, _, _, _| {
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        action();
     });
     row.add_controller(gesture);
 }
@@ -676,8 +755,7 @@ fn show_local(state: &Rc<AppState>) {
     if cwd != "/" {
         let row = row_with_icon("..", true);
         let row_state = Rc::clone(state);
-        row.set_activatable(true);
-        row.connect_activate(move |_| {
+        on_click(&row, move || {
             let current = row_state.local_cwd.borrow().clone();
             if let Some(parent) = std::path::Path::new(&current).parent() {
                 *row_state.local_cwd.borrow_mut() = parent.to_string_lossy().to_string();
@@ -703,8 +781,7 @@ fn show_local(state: &Rc<AppState>) {
         if is_dir {
             let state = Rc::clone(state);
             let path = path.to_string_lossy().to_string();
-            row.set_activatable(true);
-            row.connect_activate(move |_| {
+            on_click(&row, move || {
                 *state.local_cwd.borrow_mut() = path.clone();
                 show_local(&state);
             });
@@ -766,8 +843,7 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
     if cwd != "." {
         let row = row_with_icon("..", true);
         let row_state = Rc::clone(state);
-        row.set_activatable(true);
-        row.connect_activate(move |_| {
+        on_click(&row, move || {
             let current = row_state.remote_cwd.borrow().clone();
             let parent = match current.rsplit_once('/') {
                 Some((parent, _)) if !parent.is_empty() => parent.to_string(),
@@ -796,8 +872,7 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
         if is_dir {
             let state = Rc::clone(state);
             let path = path.clone();
-            row.set_activatable(true);
-            row.connect_activate(move |_| {
+            on_click(&row, move || {
                 *state.remote_cwd.borrow_mut() = path.clone();
                 refresh_remote(&state);
             });
@@ -815,12 +890,11 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
                     }),
                 )],
             );
-            row.set_activatable(true);
             let row_state = Rc::clone(state);
             let row_control = control.clone();
             let row_dest = dest.clone();
             let path3 = path.clone();
-            row.connect_activate(move |_| {
+            on_click(&row, move || {
                 download(&row_state, &row_control, &row_dest, &path3);
             });
             attach_drag(&row, format!("remote:{path}"));
@@ -1069,7 +1143,8 @@ fn show_group(state: &Rc<AppState>) {
         let pane_state = Rc::clone(state);
         let command = preset.command.clone();
         button.connect_clicked(move |_| {
-            if let Some(pane) = pane_state.active.borrow().clone() {
+            let pane = pane_state.active.borrow().clone();
+            if let Some(pane) = pane {
                 pane.terminal.feed_child(format!("{command}\n").as_bytes());
                 pane.terminal.grab_focus();
             }
@@ -1242,8 +1317,25 @@ fn add_server_row(list: &gtk::ListBox, server: &Server) {
     host_entry.set_hexpand(true);
     let port_entry = gtk::Entry::new();
     port_entry.set_text(&server.port);
-    port_entry.set_placeholder_text(Some("端口"));
-    port_entry.set_width_chars(6);
+    port_entry.set_placeholder_text(Some(match server.kind.as_str() {
+        "serial" => "波特率",
+        _ => "端口",
+    }));
+    port_entry.set_width_chars(8);
+    let port_hint = port_entry.clone();
+    kind_dd.connect_selected_notify(move |dd| {
+        let (placeholder, default) = match dd.selected() {
+            1 => ("端口", "23"),
+            2 => ("波特率", "115200"),
+            3 => ("端口", "3389"),
+            4 => ("端口", "5900"),
+            _ => ("端口", "22"),
+        };
+        port_hint.set_placeholder_text(Some(placeholder));
+        if port_hint.text().is_empty() {
+            port_hint.set_text(default);
+        }
+    });
     let user_entry = gtk::Entry::new();
     user_entry.set_text(&server.user);
     user_entry.set_placeholder_text(Some("用户名"));
