@@ -42,18 +42,26 @@ fn default_font() -> f64 {
     13.0
 }
 
+fn default_scale() -> f64 {
+    100.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
     pub groups: Vec<Group>,
     #[serde(default)]
     pub servers: Vec<Server>,
-    /// Font size of the file lists, in points.
+    /// Font size of the file lists, in points. Kept for older configs.
     #[serde(default = "default_font")]
     pub file_font_px: f64,
-    /// Font size of the preset command buttons, in points.
+    /// Font size of the preset command buttons, in points. Kept for older
+    /// configs; new configs use `scale_percent`.
     #[serde(default = "default_font")]
     pub preset_font_px: f64,
+    /// Scales the file lists, preset buttons and their padding, in percent.
+    #[serde(default = "default_scale")]
+    pub scale_percent: f64,
 }
 
 impl Default for Config {
@@ -101,6 +109,7 @@ impl Default for Config {
             servers: Vec::new(),
             file_font_px: default_font(),
             preset_font_px: default_font(),
+            scale_percent: default_scale(),
         }
     }
 }

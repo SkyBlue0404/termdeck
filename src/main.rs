@@ -677,10 +677,7 @@ fn clear_list(list: &gtk::ListBox) {
 fn row_with_icon(name: &str, is_dir: bool) -> gtk::ListBoxRow {
     let row = gtk::ListBoxRow::new();
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    line.set_margin_start(10);
-    line.set_margin_end(10);
-    line.set_margin_top(4);
-    line.set_margin_bottom(4);
+    line.add_css_class("file-row");
     line.append(&gtk::Image::from_icon_name(if is_dir {
         "folder-symbolic"
     } else {
@@ -939,7 +936,7 @@ fn download(state: &Rc<AppState>, control: &str, dest: &str, remote_path: &str) 
         let result = std::process::Command::new("scp")
             .arg("-o")
             .arg(format!("ControlPath={control}"))
-            .arg(format!("{dest}:{}", shell_quote(&remote)))
+            .arg(format!("{dest}:{remote}"))
             .arg(&target_dir)
             .output();
         let message = match result {
@@ -966,7 +963,7 @@ fn upload_file(state: &Rc<AppState>, local_path: &str, remote_dir: &str) {
             .arg("-o")
             .arg(format!("ControlPath={control}"))
             .arg(&local)
-            .arg(format!("{dest}:{}/", shell_quote(&remote)))
+            .arg(format!("{dest}:{remote}/"))
             .output();
         let message = match result {
             Ok(output) if output.status.success() => format!("已上传 {local}"),
@@ -1480,16 +1477,26 @@ fn collect_rows(list: &gtk::ListBox) -> Vec<(String, String)> {
 
 fn apply_styles(state: &Rc<AppState>) {
     let config = state.config.borrow();
+    let s = (config.scale_percent.clamp(50.0, 150.0)) / 100.0;
     let css = format!(
-        ".pane-toolbar {{ padding: 2px 6px; background: alpha(currentColor, 0.04); }}\
-         .pane-toolbar button {{ min-height: 24px; min-width: 24px; padding: 2px; }}\
-         .server-chip {{ font-weight: 600; }}\
-         .pane-head {{ padding: 2px 6px; background: alpha(currentColor, 0.05); }}\
-         .pane-title {{ font-size: 0.8rem; }}\
-         .file-label {{ font-size: {}px; }}\
-         .preset-button {{ font-size: {}px; }}\
+        ".pane-toolbar {{ padding: {tp}px 6px; background: alpha(currentColor, 0.04); }}\
+         .pane-toolbar button {{ min-height: {bh}px; min-width: {bw}px; padding: {bp}px; }}\
+         .server-chip {{ font-weight: 600; font-size: {ft}px; }}\
+         .pane-head {{ padding: {ph}px 6px; background: alpha(currentColor, 0.05); }}\
+         .pane-title {{ font-size: {pt}px; }}\
+         .file-row {{ padding: {rp}px 10px; min-height: {rh}px; }}\
+         .file-label {{ font-size: {ft}px; }}\
+         .preset-button {{ font-size: {ft}px; min-height: {bh}px; padding: {bp}px 10px; }}\
          list.navigation-sidebar row {{ border-radius: 6px; }}",
-        config.file_font_px, config.preset_font_px
+        tp = (2.0 * s).round(),
+        bh = (26.0 * s).round(),
+        bw = (26.0 * s).round(),
+        bp = (2.0 * s).round(),
+        ph = (2.0 * s).round(),
+        pt = (11.0 * s).round(),
+        rp = (4.0 * s).round(),
+        rh = (20.0 * s).round(),
+        ft = (13.0 * s).round(),
     );
     state.ui_provider.load_from_string(&css);
 }
@@ -1573,18 +1580,15 @@ fn open_settings(state: &Rc<AppState>) {
     let add_group = gtk::Button::with_label("添加分组");
     let remove_group = gtk::Button::with_label("删除当前分组");
 
-    let file_font = gtk::SpinButton::with_range(8.0, 28.0, 1.0);
-    file_font.set_value(working.borrow().file_font_px);
-    let preset_font = gtk::SpinButton::with_range(8.0, 28.0, 1.0);
-    preset_font.set_value(working.borrow().preset_font_px);
+    let scale_spin = gtk::SpinButton::with_range(50.0, 150.0, 1.0);
+    scale_spin.set_value(working.borrow().scale_percent);
+    scale_spin.set_numeric(true);
     let ui_title = gtk::Label::new(Some("界面"));
     ui_title.set_xalign(0.0);
     ui_title.add_css_class("heading");
     let font_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    font_line.append(&gtk::Label::new(Some("文件区文字大小")));
-    font_line.append(&file_font);
-    font_line.append(&gtk::Label::new(Some("按键文字大小")));
-    font_line.append(&preset_font);
+    font_line.append(&gtk::Label::new(Some("界面缩放 (%)")));
+    font_line.append(&scale_spin);
 
     let servers_title = gtk::Label::new(Some("服务器"));
     servers_title.set_xalign(0.0);
@@ -1715,8 +1719,7 @@ fn open_settings(state: &Rc<AppState>) {
         let commit_commands = Rc::clone(&commit_commands);
         let servers_list = servers_list.clone();
         let dialog = dialog.clone();
-        let file_font = file_font.clone();
-        let preset_font = preset_font.clone();
+        let scale_spin = scale_spin.clone();
         move |_| {
             commit_commands();
             let servers: Vec<Server> = collect_servers(&servers_list)
@@ -1726,8 +1729,7 @@ fn open_settings(state: &Rc<AppState>) {
                 })
                 .collect();
             working.borrow_mut().servers = servers;
-            working.borrow_mut().file_font_px = file_font.value();
-            working.borrow_mut().preset_font_px = preset_font.value();
+            working.borrow_mut().scale_percent = scale_spin.value();
             config::save(&working.borrow().clone());
             *state.config.borrow_mut() = working.borrow().clone();
             apply_styles(&state);
