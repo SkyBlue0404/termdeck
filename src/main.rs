@@ -359,12 +359,9 @@ fn build_ui(app: &adw::Application) {
     local_refresh.add_css_class("flat");
     local_refresh.set_tooltip_text(Some("刷新本地目录"));
     let local_header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    local_header.set_margin_start(10);
-    local_header.set_margin_end(6);
-    local_header.set_margin_top(5);
-    local_header.set_margin_bottom(5);
+    local_header.add_css_class("dock-head");
     local_header.append(&local_path);
-    let follow_label = gtk::Label::new(Some("跟随终端"));
+    let follow_label = gtk::Label::new(Some("跟随"));
     follow_label.add_css_class("dim-label");
     let follow_switch = gtk::Switch::new();
     follow_switch.set_tooltip_text(Some("左侧目录跟随当前聚焦终端的路径"));
@@ -393,20 +390,25 @@ fn build_ui(app: &adw::Application) {
     let download_sel = gtk::Button::with_label("下载选中");
     download_sel.add_css_class("flat");
     download_sel.set_sensitive(false);
+    download_sel.set_visible(false);
     let delete_sel = gtk::Button::with_label("删除选中");
     delete_sel.add_css_class("flat");
     delete_sel.add_css_class("destructive-action");
     delete_sel.set_sensitive(false);
-    let remote_header = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-    remote_header.set_margin_start(10);
-    remote_header.set_margin_end(6);
-    remote_header.set_margin_top(5);
-    remote_header.set_margin_bottom(5);
-    remote_header.append(&remote_path);
-    remote_header.append(&download_sel);
-    remote_header.append(&delete_sel);
-    remote_header.append(&upload_button);
-    remote_header.append(&remote_refresh);
+    delete_sel.set_visible(false);
+    let remote_top = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    remote_top.add_css_class("dock-head");
+    remote_top.append(&remote_path);
+    remote_top.append(&upload_button);
+    remote_top.append(&remote_refresh);
+    let remote_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    remote_actions.add_css_class("dock-actions");
+    remote_actions.set_halign(gtk::Align::Start);
+    remote_actions.append(&download_sel);
+    remote_actions.append(&delete_sel);
+    let remote_header = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    remote_header.append(&remote_top);
+    remote_header.append(&remote_actions);
 
     let remote_list = gtk::ListBox::new();
     remote_list.add_css_class("navigation-sidebar");
@@ -430,7 +432,7 @@ fn build_ui(app: &adw::Application) {
         .orientation(gtk::Orientation::Vertical)
         .start_child(&local_section)
         .end_child(&remote_section)
-        .position(280)
+        .position(300)
         .resize_start_child(true)
         .resize_end_child(true)
         .shrink_start_child(false)
@@ -441,7 +443,7 @@ fn build_ui(app: &adw::Application) {
         .orientation(gtk::Orientation::Horizontal)
         .start_child(&dock)
         .end_child(&tabs_box)
-        .position(320)
+        .position(340)
         .resize_start_child(true)
         .resize_end_child(true)
         .shrink_start_child(false)
@@ -1214,8 +1216,10 @@ fn spec_from_server(server: &Server) -> SessionSpec {
 
 fn update_selection_buttons(state: &Rc<AppState>) {
     let count = state.selected_remote.borrow().len();
-    state.download_sel.set_label(&format!("下载选中 ({count})"));
-    state.delete_sel.set_label(&format!("删除选中 ({count})"));
+    state.download_sel.set_label(&format!("下载 ({count})"));
+    state.delete_sel.set_label(&format!("删除 ({count})"));
+    state.download_sel.set_visible(count > 0);
+    state.delete_sel.set_visible(count > 0);
     state.download_sel.set_sensitive(count > 0);
     state.delete_sel.set_sensitive(count > 0);
 }
@@ -1660,22 +1664,28 @@ fn apply_styles(state: &Rc<AppState>) {
 fn apply_css(state: &Rc<AppState>, scale_percent: f64) {
     let s = (scale_percent.clamp(50.0, 150.0)) / 100.0;
     let css = format!(
-        ".pane-toolbar {{ padding: {tp}px 6px; background: alpha(currentColor, 0.04); }}\
-         .pane-toolbar button {{ min-height: {bh}px; min-width: {bw}px; padding: {bp}px; }}\
-         .server-chip {{ font-weight: 600; font-size: {ft}px; }}\
-         .pane-head {{ padding: {ph}px 6px; background: alpha(currentColor, 0.05); }}\
-         .pane-title {{ font-size: {pt}px; }}\
-         .file-row {{ padding: {rp}px 10px; min-height: {rh}px; }}\
+        ".pane-toolbar {{ padding: {tp}px 10px; background: alpha(currentColor, 0.035); border-bottom: 1px solid alpha(currentColor, 0.06); }}\
+         .pane-toolbar button {{ min-height: {bh}px; min-width: {bw}px; padding: {bp}px 6px; }}\
+         .server-chip {{ font-weight: 600; font-size: {ft}px; border-radius: 999px; }}\
+         .pane-head {{ padding: {ph}px 8px; background: alpha(currentColor, 0.04); border-bottom: 1px solid alpha(currentColor, 0.05); }}\
+         .pane-title {{ font-size: {pt}px; opacity: 0.75; }}\
+         .dock-head {{ padding: {rp}px 10px; background: alpha(currentColor, 0.035); }}\
+         .dock-actions {{ padding: 0 10px {ap}px 10px; background: transparent; }}\
+         .dock-actions button {{ min-height: {bh}px; padding: {bp}px 10px; }}\
+         .file-row {{ padding: {rp}px 12px; min-height: {rh}px; }}\
          .file-label {{ font-size: {ft}px; }}\
-         .preset-button {{ font-size: {ft}px; min-height: {bh}px; padding: {bp}px 10px; }}\
-         list.navigation-sidebar row {{ border-radius: 6px; }}",
+         .preset-bar {{ background: alpha(currentColor, 0.03); border-top: 1px solid alpha(currentColor, 0.06); }}\
+         .preset-button {{ font-size: {ft}px; min-height: {bh}px; padding: {bp}px 12px; border-radius: 999px; }}\
+         list.navigation-sidebar {{ background: transparent; }}\
+         list.navigation-sidebar row {{ border-radius: 7px; margin: 1px 6px; }}",
         tp = (2.0 * s).round(),
         bh = (26.0 * s).round(),
         bw = (26.0 * s).round(),
         bp = (2.0 * s).round(),
         ph = (2.0 * s).round(),
         pt = (11.0 * s).round(),
-        rp = (4.0 * s).round(),
+        rp = (5.0 * s).round(),
+        ap = (3.0 * s).round(),
         rh = (20.0 * s).round(),
         ft = (13.0 * s).round(),
     );
