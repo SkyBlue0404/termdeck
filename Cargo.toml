@@ -1,0 +1,10 @@
+[package]
+name = "termdeck"
+version = "0.1.0"
+edition = "2021"
+description = "A terminal-first remote workspace: shell, quick commands and file transfer in one window"
+
+[dependencies]
+gtk = { version = "0.10", package = "gtk4" }
+adw = { version = "0.8", package = "libadwaita", features = ["v1_5"] }
+vte4 = "0.9"
