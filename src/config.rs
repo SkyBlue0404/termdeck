@@ -19,8 +19,22 @@ pub struct Group {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Server {
     pub name: String,
-    /// Anything the new-session box accepts: `user@host`, with an optional
-    /// `-p port`.
+    /// ssh, telnet, serial, rdp or vnc.
+    #[serde(default)]
+    pub kind: String,
+    /// Host name, IP address, or the device for a serial connection.
+    #[serde(default)]
+    pub host: String,
+    /// Port, or the baud rate for a serial connection.
+    #[serde(default)]
+    pub port: String,
+    #[serde(default)]
+    pub user: String,
+    /// Kept in the local config file; only used by ssh.
+    #[serde(default)]
+    pub password: String,
+    /// Older configs stored one `user@host` line here.
+    #[serde(default)]
     pub target: String,
 }
 

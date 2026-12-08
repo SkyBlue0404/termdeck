@@ -31,6 +31,7 @@ enum Kind {
 struct SessionSpec {
     title: String,
     argv: Vec<String>,
+    env: Vec<String>,
     kind: Kind,
     cwd: Option<String>,
 }
@@ -52,6 +53,7 @@ impl SessionSpec {
             title: "本地".into(),
             argv: vec![shell],
             kind: Kind::Local,
+            env: Vec::new(),
             cwd: glib::home_dir().to_str().map(str::to_owned),
         }
     }
@@ -83,6 +85,7 @@ impl SessionSpec {
                     title: dest.clone(),
                     argv,
                     kind: Kind::Ssh { control, dest },
+                    env: Vec::new(),
                     cwd: None,
                 }
             }
@@ -97,6 +100,7 @@ impl SessionSpec {
                     title,
                     argv,
                     kind: Kind::Telnet,
+                    env: Vec::new(),
                     cwd: None,
                 }
             }
@@ -107,6 +111,7 @@ impl SessionSpec {
                     title: device.to_string(),
                     argv: vec!["picocom".into(), "-b".into(), baud.into(), device.into()],
                     kind: Kind::Serial,
+                    env: Vec::new(),
                     cwd: None,
                 }
             }
@@ -116,6 +121,7 @@ impl SessionSpec {
                     title: host.clone(),
                     argv: Vec::new(),
                     kind: Kind::Rdp(host),
+                    env: Vec::new(),
                     cwd: None,
                 }
             }
@@ -125,6 +131,7 @@ impl SessionSpec {
                     title: host.clone(),
                     argv: Vec::new(),
                     kind: Kind::Vnc(host),
+                    env: Vec::new(),
                     cwd: None,
                 }
             }
@@ -144,6 +151,7 @@ impl SessionSpec {
                         dest.clone(),
                     ],
                     kind: Kind::Ssh { control, dest },
+                    env: Vec::new(),
                     cwd: None,
                 }
             }
@@ -226,11 +234,12 @@ impl TerminalPane {
 
     fn spawn(&self) {
         let args: Vec<&str> = self.spec.argv.iter().map(String::as_str).collect();
+        let envs: Vec<&str> = self.spec.env.iter().map(String::as_str).collect();
         self.terminal.spawn_async(
             vte4::PtyFlags::DEFAULT,
             self.spec.cwd.as_deref(),
             &args,
-            &[],
+            &envs,
             glib::SpawnFlags::DEFAULT,
             || {},
             -1,
@@ -260,24 +269,44 @@ fn alert(window: &adw::ApplicationWindow, heading: &str, body: &str) {
 }
 
 fn build_ui(app: &adw::Application) {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(
+        ".pane-toolbar { padding: 2px 6px; background: alpha(currentColor, 0.04); }\
+         .pane-toolbar button { min-height: 24px; min-width: 24px; padding: 2px; }\
+         .server-chip { font-weight: 600; }\
+         list.navigation-sidebar row { border-radius: 6px; }\
+         .preset-bar { padding: 2px 0; }",
+    );
+    if let Some(display) = gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+
     let header = adw::HeaderBar::new();
     header.set_title_widget(Some(&adw::WindowTitle::new("TermDeck", "")));
-
-    let new_button = gtk::Button::from_icon_name("tab-new-symbolic");
-    new_button.set_tooltip_text(Some("新会话"));
-    header.pack_start(&new_button);
 
     let settings_button = gtk::Button::from_icon_name("emblem-system-symbolic");
     settings_button.set_tooltip_text(Some("设置"));
     header.pack_end(&settings_button);
 
+    let menu = gio::Menu::new();
+    menu.append(Some("关于 TermDeck"), Some("win.about"));
+    let menu_button = gtk::MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .menu_model(&menu)
+        .build();
+    header.pack_end(&menu_button);
+
     let split_v = gtk::Button::from_icon_name("view-grid-symbolic");
     split_v.set_tooltip_text(Some("上下分屏"));
-    header.pack_end(&split_v);
+    split_v.add_css_class("flat");
 
     let split_h = gtk::Button::from_icon_name("view-dual-symbolic");
     split_h.set_tooltip_text(Some("左右分屏"));
-    header.pack_end(&split_h);
+    split_h.add_css_class("flat");
 
     let tabs = adw::TabView::new();
     tabs.set_vexpand(true);
@@ -301,7 +330,16 @@ fn build_ui(app: &adw::Application) {
             .build(),
     );
 
+    let pane_toolbar = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    pane_toolbar.add_css_class("pane-toolbar");
+    let pane_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    pane_spacer.set_hexpand(true);
+    pane_toolbar.append(&pane_spacer);
+    pane_toolbar.append(&split_h);
+    pane_toolbar.append(&split_v);
+
     let tabs_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    tabs_box.append(&pane_toolbar);
     tabs_box.append(&tab_bar);
     tabs_box.append(&tabs);
 
@@ -323,7 +361,7 @@ fn build_ui(app: &adw::Application) {
 
     let local_list = gtk::ListBox::new();
     local_list.add_css_class("navigation-sidebar");
-    local_list.set_activate_on_single_click(false);
+    local_list.set_activate_on_single_click(true);
     let local_scroller = gtk::ScrolledWindow::builder()
         .child(&local_list)
         .vexpand(true)
@@ -350,27 +388,40 @@ fn build_ui(app: &adw::Application) {
 
     let remote_list = gtk::ListBox::new();
     remote_list.add_css_class("navigation-sidebar");
-    remote_list.set_activate_on_single_click(false);
+    remote_list.set_activate_on_single_click(true);
     let remote_scroller = gtk::ScrolledWindow::builder()
         .child(&remote_list)
         .vexpand(true)
         .build();
 
-    let dock = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    dock.append(&local_header);
-    dock.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    dock.append(&local_scroller);
-    dock.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    dock.append(&remote_header);
-    dock.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    dock.append(&remote_scroller);
+    let local_section = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    local_section.append(&local_header);
+    local_section.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    local_section.append(&local_scroller);
+
+    let remote_section = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    remote_section.append(&remote_header);
+    remote_section.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    remote_section.append(&remote_scroller);
+
+    let dock = gtk::Paned::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .start_child(&local_section)
+        .end_child(&remote_section)
+        .position(280)
+        .resize_start_child(true)
+        .resize_end_child(true)
+        .shrink_start_child(false)
+        .shrink_end_child(false)
+        .build();
 
     let terminal_area = gtk::Paned::builder()
         .orientation(gtk::Orientation::Horizontal)
         .start_child(&dock)
         .end_child(&tabs_box)
         .position(320)
-        .resize_start_child(false)
+        .resize_start_child(true)
+        .resize_end_child(true)
         .shrink_start_child(false)
         .build();
 
@@ -388,6 +439,7 @@ fn build_ui(app: &adw::Application) {
         .build();
     let preset_bar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     preset_bar.add_css_class("toolbar");
+    preset_bar.add_css_class("preset-bar");
     preset_bar.append(&group_dd);
     preset_bar.append(&gtk::Separator::new(gtk::Orientation::Vertical));
     preset_bar.append(&preset_scroller);
@@ -409,6 +461,13 @@ fn build_ui(app: &adw::Application) {
         .default_height(800)
         .content(&toolbar)
         .build();
+
+    let about_action = gio::SimpleAction::new("about", None);
+    about_action.connect_activate({
+        let window = window.clone();
+        move |_, _| show_about(&window)
+    });
+    window.add_action(&about_action);
 
     let (transfer_tx, transfer_rx) = mpsc::channel::<String>();
     let state = Rc::new(AppState {
@@ -438,10 +497,6 @@ fn build_ui(app: &adw::Application) {
         }
     });
 
-    new_button.connect_clicked({
-        let state = Rc::clone(&state);
-        move |_| new_session(&state)
-    });
     settings_button.connect_clicked({
         let state = Rc::clone(&state);
         move |_| open_settings(&state)
@@ -857,6 +912,107 @@ fn upload_to_remote(state: &Rc<AppState>) {
     });
 }
 
+fn spec_from_server(server: &Server) -> SessionSpec {
+    let kind = if server.kind.is_empty() {
+        "ssh"
+    } else {
+        server.kind.as_str()
+    };
+    match kind {
+        "telnet" => {
+            let mut argv = vec!["telnet".to_string(), server.host.clone()];
+            if !server.port.is_empty() {
+                argv.push(server.port.clone());
+            }
+            SessionSpec {
+                title: server.name.clone(),
+                argv,
+                env: Vec::new(),
+                kind: Kind::Telnet,
+                cwd: None,
+            }
+        }
+        "serial" => {
+            let device = if server.host.is_empty() {
+                "/dev/ttyUSB0"
+            } else {
+                server.host.as_str()
+            };
+            let baud = if server.port.is_empty() {
+                "115200"
+            } else {
+                server.port.as_str()
+            };
+            SessionSpec {
+                title: server.name.clone(),
+                argv: vec!["picocom".into(), "-b".into(), baud.into(), device.into()],
+                env: Vec::new(),
+                kind: Kind::Serial,
+                cwd: None,
+            }
+        }
+        "rdp" => SessionSpec {
+            title: server.name.clone(),
+            argv: Vec::new(),
+            env: Vec::new(),
+            kind: Kind::Rdp(server.host.clone()),
+            cwd: None,
+        },
+        "vnc" => SessionSpec {
+            title: server.name.clone(),
+            argv: Vec::new(),
+            env: Vec::new(),
+            kind: Kind::Vnc(server.host.clone()),
+            cwd: None,
+        },
+        _ => {
+            if server.host.is_empty() && !server.target.is_empty() {
+                let mut spec = SessionSpec::parse(&format!("ssh {}", server.target));
+                spec.title = server.name.clone();
+                return spec;
+            }
+            let dest = if server.user.is_empty() {
+                server.host.clone()
+            } else {
+                format!("{}@{}", server.user, server.host)
+            };
+            let control = control_path(&format!("{dest}:{}", server.port));
+            let mut argv: Vec<String> = Vec::new();
+            let mut env: Vec<String> = Vec::new();
+            if server.password.is_empty() {
+                argv.push("ssh".into());
+            } else {
+                argv.extend(["sshpass".into(), "-e".into(), "ssh".into()]);
+                env.push(format!("SSHPASS={}", server.password));
+            }
+            argv.extend([
+                "-o".into(),
+                "ControlMaster=auto".into(),
+                "-o".into(),
+                format!("ControlPath={control}"),
+                "-o".into(),
+                "ControlPersist=600".into(),
+            ]);
+            if !server.port.is_empty() {
+                argv.push("-p".into());
+                argv.push(server.port.clone());
+            }
+            if !server.user.is_empty() {
+                argv.push("-l".into());
+                argv.push(server.user.clone());
+            }
+            argv.push(server.host.clone());
+            SessionSpec {
+                title: server.name.clone(),
+                argv,
+                env,
+                kind: Kind::Ssh { control, dest },
+                cwd: None,
+            }
+        }
+    }
+}
+
 fn fill_servers(state: &Rc<AppState>) {
     while let Some(child) = state.servers_row.first_child() {
         state.servers_row.remove(&child);
@@ -870,14 +1026,17 @@ fn fill_servers(state: &Rc<AppState>) {
     }
     for server in &config.servers {
         let button = gtk::Button::with_label(&server.name);
-        button.set_tooltip_text(Some(&server.target));
+        button.set_tooltip_text(Some(&server.host));
         button.add_css_class("pill");
+        button.add_css_class("server-chip");
         let btn_state = Rc::clone(state);
-        let target = server.target.clone();
+        let server = server.clone();
         button.connect_clicked(move |_| {
-            let spec = SessionSpec::parse(&format!("ssh {target}"));
-            open_tab(&btn_state, spec);
-            retry_remote(&btn_state, 20);
+            let spec = spec_from_server(&server);
+            match &spec.kind {
+                Kind::Rdp(_) | Kind::Vnc(_) => launch_external(&spec.kind, &btn_state.window),
+                _ => open_tab(&btn_state, spec),
+            }
         });
         state.servers_row.append(&button);
     }
@@ -1013,47 +1172,6 @@ fn launch_external(kind: &Kind, window: &adw::ApplicationWindow) {
     }
 }
 
-fn new_session(state: &Rc<AppState>) {
-    let entry = gtk::Entry::new();
-    entry.set_placeholder_text(Some(
-        "ssh user@host / telnet host 23 / serial /dev/ttyUSB0 115200 / rdp host / vnc host（留空为本地）",
-    ));
-    let box_ = gtk::Box::new(gtk::Orientation::Vertical, 12);
-    box_.set_margin_top(12);
-    box_.set_margin_bottom(12);
-    box_.set_margin_start(12);
-    box_.set_margin_end(12);
-    box_.append(&entry);
-    let connect = gtk::Button::with_label("连接");
-    connect.add_css_class("suggested-action");
-    connect.set_halign(gtk::Align::End);
-    box_.append(&connect);
-    let dialog = adw::Dialog::builder().title("新会话").child(&box_).build();
-
-    let do_connect = {
-        let state = Rc::clone(state);
-        let entry = entry.clone();
-        let dialog = dialog.clone();
-        move || {
-            let spec = SessionSpec::parse(&entry.text());
-            match &spec.kind {
-                Kind::Rdp(_) | Kind::Vnc(_) => launch_external(&spec.kind, &state.window),
-                _ => open_tab(&state, spec),
-            }
-            dialog.close();
-        }
-    };
-    connect.connect_clicked({
-        let do_connect = do_connect.clone();
-        move |_| do_connect()
-    });
-    entry.connect_activate({
-        let do_connect = do_connect.clone();
-        move |_| do_connect()
-    });
-    dialog.present(Some(&state.window));
-}
-
 // ---- Settings: servers and preset command groups ----
 
 fn row_parts(row: &gtk::ListBoxRow) -> Vec<gtk::Entry> {
@@ -1072,21 +1190,39 @@ fn row_parts(row: &gtk::ListBoxRow) -> Vec<gtk::Entry> {
     entries
 }
 
-fn add_server_row(list: &gtk::ListBox, name: &str, target: &str) {
+fn empty_server() -> Server {
+    Server {
+        name: String::new(),
+        kind: "ssh".into(),
+        host: String::new(),
+        port: String::new(),
+        user: String::new(),
+        password: String::new(),
+        target: String::new(),
+    }
+}
+
+fn add_server_row(list: &gtk::ListBox, server: &Server) {
     let row = gtk::ListBoxRow::new();
-    let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    line.set_margin_start(6);
-    line.set_margin_end(6);
-    line.set_margin_top(4);
-    line.set_margin_bottom(4);
+    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    vbox.set_margin_start(6);
+    vbox.set_margin_end(6);
+    vbox.set_margin_top(6);
+    vbox.set_margin_bottom(6);
+
+    let line1 = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     let name_entry = gtk::Entry::new();
-    name_entry.set_text(name);
-    name_entry.set_placeholder_text(Some("名称"));
-    name_entry.set_width_chars(12);
-    let target_entry = gtk::Entry::new();
-    target_entry.set_text(target);
-    target_entry.set_placeholder_text(Some("user@host 或 -p 22 user@host"));
-    target_entry.set_hexpand(true);
+    name_entry.set_text(&server.name);
+    name_entry.set_placeholder_text(Some("服务器名称"));
+    name_entry.set_width_chars(14);
+    let kind_dd = gtk::DropDown::from_strings(&["SSH", "Telnet", "串口", "RDP", "VNC"]);
+    kind_dd.set_selected(match server.kind.as_str() {
+        "telnet" => 1,
+        "serial" => 2,
+        "rdp" => 3,
+        "vnc" => 4,
+        _ => 0,
+    });
     let remove = gtk::Button::from_icon_name("user-trash-symbolic");
     remove.add_css_class("flat");
     remove.set_tooltip_text(Some("删除"));
@@ -1095,11 +1231,89 @@ fn add_server_row(list: &gtk::ListBox, name: &str, target: &str) {
     remove.connect_clicked(move |_| {
         list_clone.remove(&row_clone);
     });
-    line.append(&name_entry);
-    line.append(&target_entry);
-    line.append(&remove);
-    row.set_child(Some(&line));
+    line1.append(&name_entry);
+    line1.append(&kind_dd);
+    line1.append(&remove);
+
+    let line2 = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let host_entry = gtk::Entry::new();
+    host_entry.set_text(&server.host);
+    host_entry.set_placeholder_text(Some("IP / 主机 / 串口设备"));
+    host_entry.set_hexpand(true);
+    let port_entry = gtk::Entry::new();
+    port_entry.set_text(&server.port);
+    port_entry.set_placeholder_text(Some("端口"));
+    port_entry.set_width_chars(6);
+    let user_entry = gtk::Entry::new();
+    user_entry.set_text(&server.user);
+    user_entry.set_placeholder_text(Some("用户名"));
+    user_entry.set_width_chars(8);
+    let password_entry = gtk::Entry::new();
+    password_entry.set_text(&server.password);
+    password_entry.set_placeholder_text(Some("密码"));
+    password_entry.set_visibility(false);
+    password_entry.set_width_chars(10);
+    line2.append(&host_entry);
+    line2.append(&port_entry);
+    line2.append(&user_entry);
+    line2.append(&password_entry);
+
+    vbox.append(&line1);
+    vbox.append(&line2);
+    row.set_child(Some(&vbox));
     list.append(&row);
+}
+
+fn collect_server_entries(
+    widget: &gtk::Widget,
+    entries: &mut Vec<gtk::Entry>,
+    dropdown: &mut Option<gtk::DropDown>,
+) {
+    if let Ok(entry) = widget.clone().downcast::<gtk::Entry>() {
+        entries.push(entry);
+        return;
+    }
+    if let Ok(dd) = widget.clone().downcast::<gtk::DropDown>() {
+        *dropdown = Some(dd);
+        return;
+    }
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        collect_server_entries(&current, entries, dropdown);
+        child = current.next_sibling();
+    }
+}
+
+fn collect_servers(list: &gtk::ListBox) -> Vec<Server> {
+    let mut out = Vec::new();
+    let mut index = 0;
+    while let Some(row) = list.row_at_index(index) {
+        if let Some(child) = row.child() {
+            let mut entries = Vec::new();
+            let mut dropdown = None;
+            collect_server_entries(&child, &mut entries, &mut dropdown);
+            if entries.len() >= 5 {
+                let kind = match dropdown.map(|dd| dd.selected()).unwrap_or(0) {
+                    1 => "telnet",
+                    2 => "serial",
+                    3 => "rdp",
+                    4 => "vnc",
+                    _ => "ssh",
+                };
+                out.push(Server {
+                    name: entries[0].text().to_string(),
+                    kind: kind.into(),
+                    host: entries[1].text().to_string(),
+                    port: entries[2].text().to_string(),
+                    user: entries[3].text().to_string(),
+                    password: entries[4].text().to_string(),
+                    target: String::new(),
+                });
+            }
+        }
+        index += 1;
+    }
+    out
 }
 
 fn add_command_row(list: &gtk::ListBox, label: &str, command: &str) {
@@ -1144,13 +1358,23 @@ fn collect_rows(list: &gtk::ListBox) -> Vec<(String, String)> {
     out
 }
 
+fn show_about(window: &adw::ApplicationWindow) {
+    let dialog = adw::AboutDialog::builder()
+        .application_name("TermDeck")
+        .application_icon("io.github.termdeck.TermDeck")
+        .developer_name("SkyBlue0404")
+        .website("https://github.com/SkyBlue0404")
+        .build();
+    dialog.present(Some(window));
+}
+
 fn open_settings(state: &Rc<AppState>) {
     let working = Rc::new(RefCell::new(state.config.borrow().clone()));
 
     let servers_list = gtk::ListBox::new();
     servers_list.add_css_class("boxed-list");
     for server in &working.borrow().servers {
-        add_server_row(&servers_list, &server.name, &server.target);
+        add_server_row(&servers_list, server);
     }
 
     let commands_list = gtk::ListBox::new();
@@ -1226,6 +1450,10 @@ fn open_settings(state: &Rc<AppState>) {
     content.set_margin_start(12);
     content.set_margin_end(12);
     content.append(&servers_title);
+    let password_note = gtk::Label::new(Some("密码以明文保存在本机 ~/.config/termdeck/config.json"));
+    password_note.add_css_class("dim-label");
+    password_note.set_xalign(0.0);
+    content.append(&password_note);
     content.append(&servers_list);
     content.append(&add_server);
     content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -1255,10 +1483,12 @@ fn open_settings(state: &Rc<AppState>) {
         .vexpand(true)
         .build();
     let dialog = adw::Dialog::builder().title("设置").child(&scroller).build();
+    dialog.set_content_width(820);
+    dialog.set_content_height(680);
 
     add_server.connect_clicked({
         let servers_list = servers_list.clone();
-        move |_| add_server_row(&servers_list, "", "")
+        move |_| add_server_row(&servers_list, &empty_server())
     });
     add_command.connect_clicked({
         let commands_list = commands_list.clone();
@@ -1335,10 +1565,11 @@ fn open_settings(state: &Rc<AppState>) {
         let dialog = dialog.clone();
         move |_| {
             commit_commands();
-            let servers = collect_rows(&servers_list)
+            let servers: Vec<Server> = collect_servers(&servers_list)
                 .into_iter()
-                .filter(|(name, target)| !name.trim().is_empty() || !target.trim().is_empty())
-                .map(|(name, target)| Server { name, target })
+                .filter(|server| {
+                    !server.name.trim().is_empty() || !server.host.trim().is_empty()
+                })
                 .collect();
             working.borrow_mut().servers = servers;
             config::save(&working.borrow().clone());
