@@ -568,7 +568,14 @@ fn build_ui(app: &adw::Application) {
         move |payload| {
             if let Some(path) = payload.strip_prefix("remote:") {
                 if let Some((control, dest)) = ssh_endpoint(&state) {
-                    download(&state, &control, &dest, path);
+                    let target = state.local_cwd.borrow().clone();
+                    download(
+                        &state,
+                        &control,
+                        &dest,
+                        path,
+                        std::path::Path::new(&target),
+                    );
                 }
             }
         }
@@ -739,7 +746,7 @@ fn attach_drag(row: &gtk::ListBoxRow, payload: String) {
     row.add_controller(source);
 }
 
-fn attach_drop(list: &gtk::ListBox, handler: impl Fn(String) + 'static) {
+fn attach_drop(widget: &impl IsA<gtk::Widget>, handler: impl Fn(String) + 'static) {
     let target = gtk::DropTarget::new(glib::types::Type::STRING, gdk::DragAction::COPY);
     target.connect_drop(move |_, value, _, _| {
         if let Ok(text) = value.get::<String>() {
@@ -749,7 +756,7 @@ fn attach_drop(list: &gtk::ListBox, handler: impl Fn(String) + 'static) {
             false
         }
     });
-    list.add_controller(target);
+    widget.add_controller(target);
 }
 
 fn active_kind(state: &Rc<AppState>) -> Option<Kind> {
@@ -896,19 +903,19 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
             attach_menu(
                 &row,
                 vec![(
-                    "下载到 ~/Downloads",
+                    "下载到本地目录",
                     Box::new(move || {
-                        download(&menu_state, &menu_control, &menu_dest, &menu_path)
+                        let target = menu_state.local_cwd.borrow().clone();
+                        download(
+                            &menu_state,
+                            &menu_control,
+                            &menu_dest,
+                            &menu_path,
+                            std::path::Path::new(&target),
+                        )
                     }),
                 )],
             );
-            let row_state = Rc::clone(state);
-            let row_control = control.clone();
-            let row_dest = dest.clone();
-            let path3 = path.clone();
-            on_click(&row, move || {
-                download(&row_state, &row_control, &row_dest, &path3);
-            });
             attach_drag(&row, format!("remote:{path}"));
         }
         state.remote_list.append(&row);
@@ -926,8 +933,14 @@ fn retry_remote(state: &Rc<AppState>, left: u32) {
     });
 }
 
-fn download(state: &Rc<AppState>, control: &str, dest: &str, remote_path: &str) {
-    let target_dir = glib::home_dir().join("Downloads");
+fn download(
+    state: &Rc<AppState>,
+    control: &str,
+    dest: &str,
+    remote_path: &str,
+    target_dir: &std::path::Path,
+) {
+    let target_dir = target_dir.to_path_buf();
     // scp cannot express a backslash in the remote path, but ssh can read
     // the file and hand the bytes back.
     if remote_path.contains('\\') {
