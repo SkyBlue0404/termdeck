@@ -200,6 +200,8 @@ struct TerminalPane {
     terminal: vte4::Terminal,
     spec: SessionSpec,
     pid: Rc<Cell<Option<glib::Pid>>>,
+    /// (control path, destination) when a manual `ssh` runs in this shell.
+    manual: RefCell<Option<(String, String)>>,
 }
 
 impl TerminalPane {
@@ -236,6 +238,7 @@ impl TerminalPane {
             terminal,
             spec,
             pid: Rc::new(Cell::new(None)),
+            manual: RefCell::new(None),
         });
 
         close.connect_clicked({
@@ -773,23 +776,50 @@ fn poll_follow(state: &Rc<AppState>) {
     let Some(pane) = state.active.borrow().clone() else {
         return;
     };
+
+    // A manual `ssh` typed into a local terminal: remember its destination
+    // and try to open our own control connection to the same host.
+    if matches!(pane.spec.kind, Kind::Local) {
+        let detected = pane
+            .pid
+            .get()
+            .and_then(|pid| find_ssh_child(pid.0));
+        match (detected, pane.manual.borrow().clone()) {
+            (Some((dest, port, control)), None) => {
+                *pane.manual.borrow_mut() = Some((control.clone(), dest.clone()));
+                std::thread::spawn(move || ensure_master(&dest, &port, &control));
+                retry_remote(state, 15);
+            }
+            (None, Some(_)) => {
+                *pane.manual.borrow_mut() = None;
+            }
+            _ => {}
+        }
+    }
+
+    let manual = pane.manual.borrow().clone();
     let mut local_path = None;
     let mut remote_path = None;
+
     if let Some(uri) = pane.terminal.current_directory_uri() {
         if let Ok((path, _host)) = glib::filename_from_uri(&uri) {
             let path = path.to_string_lossy().to_string();
-            match pane.spec.kind {
-                Kind::Ssh { .. } => remote_path = Some(path),
-                _ => local_path = Some(path),
+            let is_remote =
+                matches!(pane.spec.kind, Kind::Ssh { .. }) || manual.is_some();
+            if is_remote {
+                remote_path = Some(path);
+            } else {
+                local_path = Some(path);
             }
         }
-    } else if matches!(pane.spec.kind, Kind::Local) {
+    } else if matches!(pane.spec.kind, Kind::Local) && manual.is_none() {
         if let Some(pid) = pane.pid.get() {
             if let Ok(path) = std::fs::read_link(format!("/proc/{}/cwd", pid.0)) {
                 local_path = Some(path.to_string_lossy().to_string());
             }
         }
     }
+
     if let Some(path) = local_path {
         if *state.local_cwd.borrow() != path {
             *state.local_cwd.borrow_mut() = path;
@@ -802,6 +832,106 @@ fn poll_follow(state: &Rc<AppState>) {
             refresh_remote(state);
         }
     }
+}
+
+fn find_ssh_child(shell_pid: i32) -> Option<(String, String, String)> {
+    let children = std::fs::read_to_string(format!(
+        "/proc/{shell_pid}/task/{shell_pid}/children"
+    ))
+    .ok()?;
+    for child in children.split_whitespace() {
+        if let Some(found) = ssh_args_of(child) {
+            return Some(found);
+        }
+        if let Ok(grand) =
+            std::fs::read_to_string(format!("/proc/{child}/task/{child}/children"))
+        {
+            for inner in grand.split_whitespace() {
+                if let Some(found) = ssh_args_of(inner) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn ssh_args_of(pid: &str) -> Option<(String, String, String)> {
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    if comm.trim() != "ssh" {
+        return None;
+    }
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let args: Vec<String> = raw
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).to_string())
+        .collect();
+    parse_ssh_command(&args)
+}
+
+fn parse_ssh_command(args: &[String]) -> Option<(String, String, String)> {
+    let mut port = "22".to_string();
+    let mut dest = None;
+    let mut index = 1;
+    let takes_value = [
+        "-p", "-l", "-i", "-o", "-F", "-J", "-b", "-c", "-D", "-E", "-e", "-L", "-m", "-O",
+        "-Q", "-R", "-S", "-w",
+    ];
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--" {
+            if let Some(next) = args.get(index + 1) {
+                dest = Some(next.clone());
+            }
+            break;
+        }
+        if arg.starts_with('-') {
+            if arg == "-p" {
+                if let Some(value) = args.get(index + 1) {
+                    port = value.clone();
+                }
+            }
+            if takes_value.contains(&arg.as_str()) {
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        dest = Some(arg.clone());
+        break;
+    }
+    let dest = dest?;
+    let control = control_path(&format!("{dest}:{port}"));
+    Some((dest, port, control))
+}
+
+fn ensure_master(dest: &str, port: &str, control: &str) {
+    let (user, host) = match dest.split_once('@') {
+        Some((user, host)) => (Some(user), host),
+        None => (None, dest),
+    };
+    let mut command = std::process::Command::new("ssh");
+    command.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=4",
+        "-o",
+        "ControlMaster=yes",
+        "-o",
+        "ControlPersist=600",
+        "-o",
+        &format!("ControlPath={control}"),
+    ]);
+    if port != "22" {
+        command.arg("-p").arg(port);
+    }
+    if let Some(user) = user {
+        command.arg("-l").arg(user);
+    }
+    let _ = command.arg(host).arg("true").output();
 }
 
 fn schedule_refresh(state: &Rc<AppState>) {
@@ -952,10 +1082,14 @@ fn active_kind(state: &Rc<AppState>) -> Option<Kind> {
 }
 
 fn ssh_endpoint(state: &Rc<AppState>) -> Option<(String, String)> {
-    match active_kind(state) {
-        Some(Kind::Ssh { control, dest }) => Some((control, dest)),
-        _ => None,
+    if let Some(Kind::Ssh { control, dest }) = active_kind(state) {
+        return Some((control, dest));
     }
+    state
+        .active
+        .borrow()
+        .as_ref()
+        .and_then(|pane| pane.manual.borrow().clone())
 }
 
 fn show_local(state: &Rc<AppState>) {
@@ -1085,7 +1219,18 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
         Ok(output) if output.status.success() => output,
         Ok(output) => {
             let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            let label = gtk::Label::new(Some(&format!("无法列出远程目录：{message}")));
+            let manual = state
+                .active
+                .borrow()
+                .as_ref()
+                .map(|pane| pane.manual.borrow().is_some())
+                .unwrap_or(false);
+            let text = if manual {
+                format!("手动 SSH 会话需要密钥/Agent 才能读取远程文件（或改用保存的服务器）。\n{message}")
+            } else {
+                format!("无法列出远程目录：{message}")
+            };
+            let label = gtk::Label::new(Some(&text));
             label.add_css_class("dim-label");
             label.set_xalign(0.0);
             label.set_margin_start(10);
