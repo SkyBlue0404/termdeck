@@ -1,6 +1,6 @@
 [package]
 name = "termdeck"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "A terminal-first remote workspace: shell, quick commands and file transfer in one window"
 license = "Apache-2.0"
