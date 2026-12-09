@@ -8,6 +8,15 @@ use gtk::{gdk, gio, glib};
 
 use crate::*;
 
+/// A remote directory listing finished in the background.
+pub(crate) struct RemoteListing {
+    pub(crate) generation: u64,
+    pub(crate) control: String,
+    pub(crate) dest: String,
+    pub(crate) cwd: String,
+    pub(crate) entries: Result<Vec<(String, bool)>, String>,
+}
+
 pub(crate) fn shell_quote(path: &str) -> String {
     format!("'{}'", path.replace('\'', r#"'\''"#))
 }
@@ -282,46 +291,103 @@ pub(crate) fn show_local(state: &Rc<AppState>) {
 }
 
 pub(crate) fn refresh_remote(state: &Rc<AppState>) -> bool {
-    clear_list(&state.remote_list);
     let Some((control, dest)) = ssh_endpoint(state) else {
+        clear_list(&state.remote_list);
         state.remote_path.set_text("远程（连接 SSH 后显示）");
         let row = row_with_icon("当前会话不是 SSH", false);
         state.remote_list.append(&row);
         update_selection_buttons(state);
         return false;
     };
+    if state.listing_pending.get() {
+        return false;
+    }
     let cwd = state.remote_cwd.borrow().clone();
     state.remote_path.set_text(&format!("远程 · {cwd}"));
-    let command = format!("cd -- {} && pwd && ls -1p", shell_quote(&cwd));
-    // Run the listing off the main loop and bound the wait, so a dead link
-    // cannot freeze the window.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let ssh_args = vec![
-        "-S".to_string(),
-        control.clone(),
-        "-T".to_string(),
-        dest.clone(),
-        "--".to_string(),
-        command,
-    ];
-    std::thread::spawn(move || {
-        let result = std::process::Command::new("ssh").args(&ssh_args).output();
-        let _ = tx.send(result);
-    });
-    let output = match rx.recv_timeout(Duration::from_secs(8)) {
-        Ok(result) => result,
-        Err(_) => {
-            let row = row_with_icon("远程目录读取超时（8 秒）", false);
-            state.remote_list.append(&row);
-            update_selection_buttons(state);
-            return false;
-        }
-    };
+    clear_list(&state.remote_list);
+    let reading = row_with_icon("正在读取远程目录…", false);
+    state.remote_list.append(&reading);
 
-    let output = match output {
-        Ok(output) if output.status.success() => output,
-        Ok(output) => {
-            let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let generation = state.listing_gen.get() + 1;
+    state.listing_gen.set(generation);
+    state.listing_pending.set(true);
+    state.listing_ok.set(false);
+
+    let tx = state.listing_tx.clone();
+    let command = format!("cd -- {} && pwd && ls -1p", shell_quote(&cwd));
+    let control_copy = control.clone();
+    let dest_copy = dest.clone();
+    let requested = cwd.clone();
+    std::thread::spawn(move || {
+        let output = std::process::Command::new("ssh")
+            .args(["-S", &control_copy, "-T", &dest_copy, "--", &command])
+            .output();
+        let (cwd, entries) = match output {
+            Ok(output) if output.status.success() => {
+                let text = String::from_utf8_lossy(&output.stdout);
+                let mut lines = text.lines();
+                let actual = lines.next().unwrap_or(&requested).trim().to_string();
+                let cwd = if actual.is_empty() {
+                    requested.clone()
+                } else {
+                    actual
+                };
+                let mut entries = Vec::new();
+                for line in lines {
+                    let line = line.trim_end();
+                    if line.is_empty() || line == "./" || line == "../" {
+                        continue;
+                    }
+                    let is_dir = line.ends_with('/');
+                    let name = line.trim_end_matches('/').to_string();
+                    entries.push((name, is_dir));
+                }
+                (cwd, Ok(entries))
+            }
+            Ok(output) => (
+                requested.clone(),
+                Err(String::from_utf8_lossy(&output.stderr).trim().to_string()),
+            ),
+            Err(err) => (requested.clone(), Err(err.to_string())),
+        };
+        let _ = tx.send(RemoteListing {
+            generation,
+            control: control_copy,
+            dest: dest_copy,
+            cwd,
+            entries,
+        });
+    });
+    false
+}
+
+pub(crate) fn apply_listing(state: &Rc<AppState>, listing: RemoteListing) {
+    if listing.generation != state.listing_gen.get() {
+        return;
+    }
+    state.listing_pending.set(false);
+    let Some((control, dest)) = ssh_endpoint(state) else {
+        return;
+    };
+    if control != listing.control || dest != listing.dest {
+        return;
+    }
+
+    clear_list(&state.remote_list);
+    let cwd = listing.cwd.clone();
+    *state.remote_cwd.borrow_mut() = cwd.clone();
+    state.remote_path.set_text(&format!("远程 · {cwd}"));
+    state.selected_remote.borrow_mut().clear();
+    state.row_paths.borrow_mut().clear();
+    state.remote_checks.borrow_mut().clear();
+    state.remote_anchor.set(-1);
+
+    let entries = match listing.entries {
+        Ok(entries) => {
+            state.listing_ok.set(true);
+            entries
+        }
+        Err(message) => {
             let manual = state
                 .active
                 .borrow()
@@ -341,12 +407,8 @@ pub(crate) fn refresh_remote(state: &Rc<AppState>) -> bool {
             let row = gtk::ListBoxRow::new();
             row.set_child(Some(&label));
             state.remote_list.append(&row);
-            return false;
-        }
-        Err(err) => {
-            let row = row_with_icon(&format!("无法运行 ssh：{err}"), false);
-            state.remote_list.append(&row);
-            return false;
+            update_selection_buttons(state);
+            return;
         }
     };
 
@@ -361,28 +423,7 @@ pub(crate) fn refresh_remote(state: &Rc<AppState>) -> bool {
         state.remote_list.append(&row);
     }
 
-    let text = String::from_utf8_lossy(&output.stdout);
-    let mut lines = text.lines();
-    let actual = lines.next().unwrap_or(&cwd).trim().to_string();
-    if !actual.is_empty() && actual != cwd {
-        *state.remote_cwd.borrow_mut() = actual.clone();
-    }
-    let cwd = if actual.is_empty() { cwd } else { actual };
-    state.remote_path.set_text(&format!("远程 · {cwd}"));
-
-    state.selected_remote.borrow_mut().clear();
-    state.row_paths.borrow_mut().clear();
-    state.remote_checks.borrow_mut().clear();
-    state.remote_anchor.set(-1);
-    update_selection_buttons(state);
-
-    for line in lines {
-        let line = line.trim_end();
-        if line.is_empty() || line == "./" || line == "../" {
-            continue;
-        }
-        let is_dir = line.ends_with('/');
-        let name = line.trim_end_matches('/').to_string();
+    for (name, is_dir) in entries {
         let path = remote_join(&cwd, &name);
         let row = row_with_icon(&name, is_dir);
         if is_dir {
@@ -445,6 +486,7 @@ pub(crate) fn refresh_remote(state: &Rc<AppState>) -> bool {
                 line.prepend(&check);
             }
             state.remote_checks.borrow_mut().insert(key, check.clone());
+            attach_drag(&row, format!("remote:{path}"));
             let sel_state = Rc::clone(state);
             let sel_path = path.clone();
             let check_toggle = check.clone();
@@ -468,20 +510,20 @@ pub(crate) fn refresh_remote(state: &Rc<AppState>) -> bool {
                 sel_state.remote_anchor.set(row_for_index.index());
                 update_selection_buttons(&sel_state);
             });
-
-            attach_drag(&row, format!("remote:{path}"));
         }
         state.remote_list.append(&row);
     }
     update_selection_buttons(state);
-    true
 }
 
 pub(crate) fn retry_remote(state: &Rc<AppState>, left: u32) {
     let state = Rc::clone(state);
     glib::timeout_add_local_once(Duration::from_millis(700), move || {
-        let ready = matches!(active_kind(&state), Some(Kind::Ssh { .. })) && refresh_remote(&state);
-        if !ready && left > 1 {
+        if state.listing_ok.get() || !matches!(active_kind(&state), Some(Kind::Ssh { .. })) {
+            return;
+        }
+        refresh_remote(&state);
+        if left > 1 {
             retry_remote(&state, left - 1);
         }
     });

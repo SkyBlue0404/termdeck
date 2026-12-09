@@ -292,6 +292,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
     window.add_action(&about_action);
 
     let (transfer_tx, transfer_rx) = mpsc::channel::<String>();
+    let (listing_tx, listing_rx) = mpsc::channel::<RemoteListing>();
     let state = Rc::new(AppState {
         window: window.clone(),
         tabs: tabs.clone(),
@@ -309,6 +310,10 @@ pub(crate) fn build_ui(app: &adw::Application) {
         follow: Rc::new(Cell::new(false)),
         transfer_tx,
         ui_provider,
+        listing_tx,
+        listing_gen: Cell::new(0),
+        listing_pending: Cell::new(false),
+        listing_ok: Cell::new(false),
         selected_remote: RefCell::new(HashSet::new()),
         select_all_remote,
         select_all_local,
@@ -344,6 +349,16 @@ pub(crate) fn build_ui(app: &adw::Application) {
     }
 
     apply_theme(&state);
+
+    glib::timeout_add_local(Duration::from_millis(100), {
+        let state = Rc::clone(&state);
+        move || {
+            while let Ok(listing) = listing_rx.try_recv() {
+                apply_listing(&state, listing);
+            }
+            glib::ControlFlow::Continue
+        }
+    });
 
     glib::timeout_add_local(Duration::from_millis(200), {
         let window = window.clone();

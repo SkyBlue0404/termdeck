@@ -215,6 +215,10 @@ struct AppState {
     local_anchor: Cell<i32>,
     panes: RefCell<HashMap<usize, Weak<TerminalPane>>>,
     dock_paned: gtk::Paned,
+    listing_tx: mpsc::Sender<RemoteListing>,
+    listing_gen: Cell<u64>,
+    listing_pending: Cell<bool>,
+    listing_ok: Cell<bool>,
 }
 
 struct TerminalPane {
