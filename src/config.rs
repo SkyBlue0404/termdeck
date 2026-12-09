@@ -50,6 +50,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_theme() -> String {
+    "simple".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -78,6 +82,9 @@ pub struct Config {
     pub show_cut: bool,
     #[serde(default = "default_true")]
     pub show_paste: bool,
+    /// simple, tech or dark.
+    #[serde(default = "default_theme")]
+    pub theme: String,
 }
 
 impl Default for Config {
@@ -132,6 +139,7 @@ impl Default for Config {
             show_copy: true,
             show_cut: true,
             show_paste: true,
+            theme: default_theme(),
         }
     }
 }

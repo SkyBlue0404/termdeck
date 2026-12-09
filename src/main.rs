@@ -210,6 +210,8 @@ struct TerminalPane {
     pid: Rc<Cell<Option<glib::Pid>>>,
     /// (control path, destination) when a manual `ssh` runs in this shell.
     manual: RefCell<Option<(String, String)>>,
+    name: Rc<RefCell<String>>,
+    name_label: gtk::Label,
 }
 
 impl TerminalPane {
@@ -236,6 +238,9 @@ impl TerminalPane {
         close.set_tooltip_text(Some("关闭分屏"));
         let header = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         header.add_css_class("pane-head");
+        if let Some(cursor) = gdk::Cursor::from_name("grab", None) {
+            header.set_cursor(Some(&cursor));
+        }
         header.append(&pane_title);
         header.append(&close);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -248,6 +253,8 @@ impl TerminalPane {
             spec,
             pid: Rc::new(Cell::new(None)),
             manual: RefCell::new(None),
+            name: title_text.clone(),
+            name_label: pane_title.clone(),
         });
         state
             .panes
@@ -270,6 +277,17 @@ impl TerminalPane {
         });
         pane_title.add_controller(rename);
 
+        let menu = gtk::GestureClick::new();
+        menu.set_button(3);
+        menu.set_propagation_phase(gtk::PropagationPhase::Capture);
+        menu.connect_pressed({
+            let state = Rc::clone(state);
+            let pane = pane.clone();
+            let header = header.clone();
+            move |_, _, x, y| show_pane_menu(&state, &pane, &header, x, y)
+        });
+        header.add_controller(menu);
+
         // Dragging the header onto a sibling swaps the two panes.
         let payload = format!("pane:{}", pane.root.as_ptr() as usize);
         let source = gtk::DragSource::new();
@@ -280,9 +298,24 @@ impl TerminalPane {
         header.add_controller(source);
 
         let target = gtk::DropTarget::new(glib::types::Type::STRING, gdk::DragAction::COPY);
+        target.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let highlight = pane.root.clone();
+        target.connect_enter({
+            let highlight = highlight.clone();
+            move |_, _, _| {
+                highlight.add_css_class("drop-target");
+                gdk::DragAction::COPY
+            }
+        });
+        target.connect_leave({
+            let highlight = highlight.clone();
+            move |_| highlight.remove_css_class("drop-target")
+        });
         let window_state = Rc::clone(state);
         let this_pane = Rc::downgrade(&pane);
+        let drop_highlight = highlight.clone();
         target.connect_drop(move |_, value, _, _| {
+            drop_highlight.remove_css_class("drop-target");
             let Ok(text) = value.get::<String>() else {
                 return false;
             };
@@ -304,7 +337,7 @@ impl TerminalPane {
             move_or_swap(&source, &target, &window_state);
             true
         });
-        header.add_controller(target);
+        pane.root.add_controller(target);
 
         close.connect_clicked({
             let root: gtk::Widget = pane.root.clone().upcast();
@@ -380,6 +413,17 @@ fn build_ui(app: &adw::Application) {
     let settings_button = gtk::Button::from_icon_name("emblem-system-symbolic");
     settings_button.set_tooltip_text(Some("设置"));
     header.pack_end(&settings_button);
+
+    let theme_menu = gio::Menu::new();
+    for (label, name) in [("简洁", "simple"), ("科技", "tech"), ("黑夜", "dark")] {
+        theme_menu.append(Some(label), Some(&format!("app.theme-{name}")));
+    }
+    let theme_button = gtk::MenuButton::builder()
+        .icon_name("preferences-desktop-theme-symbolic")
+        .tooltip_text("界面风格")
+        .menu_model(&theme_menu)
+        .build();
+    header.pack_end(&theme_button);
 
     let menu = gio::Menu::new();
     menu.append(Some("关于 TermDeck"), Some("win.about"));
@@ -617,6 +661,7 @@ fn build_ui(app: &adw::Application) {
         .default_height(800)
         .content(&toolbar)
         .build();
+    window.add_css_class("termdeck");
 
     let about_action = gio::SimpleAction::new("about", None);
     about_action.connect_activate({
@@ -668,7 +713,16 @@ fn build_ui(app: &adw::Application) {
         panes: RefCell::new(HashMap::new()),
         dock_paned: terminal_area.clone(),
     });
-    apply_styles(&state);
+    for (name, _label) in [("simple", "简洁"), ("tech", "科技"), ("dark", "黑夜")] {
+        let action = gio::SimpleAction::new(&format!("theme-{name}"), None);
+        action.connect_activate({
+            let state = Rc::clone(&state);
+            move |_, _| set_theme(&state, name)
+        });
+        app.add_action(&action);
+    }
+
+    apply_theme(&state);
 
     glib::timeout_add_local(Duration::from_millis(200), {
         let window = window.clone();
@@ -1041,6 +1095,127 @@ fn ensure_master(dest: &str, port: &str, control: &str) {
         command.arg("-l").arg(user);
     }
     let _ = command.arg(host).arg("true").output();
+}
+
+fn show_pane_menu(
+    state: &Rc<AppState>,
+    pane: &Rc<TerminalPane>,
+    header: &gtk::Box,
+    x: f64,
+    y: f64,
+) {
+    let popover = gtk::Popover::new();
+    let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
+
+    let rename_state = Rc::clone(state);
+    let rename_name = pane.name.clone();
+    let rename_label = pane.name_label.clone();
+    let rename = gtk::Button::with_label("重命名");
+    rename.add_css_class("flat");
+    let p = popover.clone();
+    rename.connect_clicked(move |_| {
+        p.popdown();
+        rename_pane(&rename_state, &rename_name, &rename_label);
+    });
+    box_.append(&rename);
+
+    let pages = state.tabs.pages();
+    for index in 0..pages.n_items() {
+        let Some(page) = pages.item(index).and_downcast::<adw::TabPage>() else {
+            continue;
+        };
+        let child = page.child();
+        if find_pane_in(state, &child)
+            .map(|found| Rc::ptr_eq(&found, pane))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let title = page.title().to_string();
+        let item = gtk::Button::with_label(&format!("移到标签页：{title}"));
+        item.add_css_class("flat");
+        let state = Rc::clone(state);
+        let pane = pane.clone();
+        let p = popover.clone();
+        item.connect_clicked(move |_| {
+            p.popdown();
+            move_pane_to_tab(&state, &pane, &page);
+        });
+        box_.append(&item);
+    }
+
+    popover.set_child(Some(&box_));
+    popover.set_parent(header);
+    let rect = gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+    popover.set_pointing_to(Some(&rect));
+    popover.popup();
+    popover.connect_closed(|popover| popover.unparent());
+}
+
+fn find_pane_in(state: &Rc<AppState>, widget: &gtk::Widget) -> Option<Rc<TerminalPane>> {
+    let key = widget.as_ptr() as usize;
+    if let Some(pane) = state.panes.borrow().get(&key).and_then(Weak::upgrade) {
+        return Some(pane);
+    }
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        if let Some(found) = find_pane_in(state, &current) {
+            return Some(found);
+        }
+        child = current.next_sibling();
+    }
+    None
+}
+
+fn detach_pane(source: &Rc<TerminalPane>, state: &Rc<AppState>) {
+    let Some(parent) = source.root.parent() else { return };
+    let source_root: gtk::Widget = source.root.clone().upcast();
+    if let Some(paned) = parent.downcast_ref::<gtk::Paned>() {
+        let sibling = if paned.start_child().as_ref() == Some(&source_root) {
+            paned.end_child()
+        } else {
+            paned.start_child()
+        };
+        paned.set_start_child(None::<&gtk::Widget>);
+        paned.set_end_child(None::<&gtk::Widget>);
+        if let Some(sibling) = sibling {
+            if let Some(grand) = paned.parent() {
+                let paned_widget: gtk::Widget = paned.clone().upcast();
+                if let Some(outer) = grand.downcast_ref::<gtk::Paned>() {
+                    if outer.start_child().as_ref() == Some(&paned_widget) {
+                        outer.set_start_child(Some(&sibling));
+                    } else {
+                        outer.set_end_child(Some(&sibling));
+                    }
+                } else if let Some(holder) = grand.downcast_ref::<gtk::Box>() {
+                    holder.remove(paned);
+                    holder.append(&sibling);
+                }
+            }
+        }
+    } else if let Some(holder) = parent.downcast_ref::<gtk::Box>() {
+        holder.remove(&source.root);
+        if holder.first_child().is_none() {
+            close_holder_page(state, &parent);
+        }
+    }
+}
+
+fn move_pane_to_tab(state: &Rc<AppState>, source: &Rc<TerminalPane>, page: &adw::TabPage) {
+    let child = page.child();
+    detach_pane(source, state);
+    if let Some(target) = find_pane_in(state, &child) {
+        if Rc::ptr_eq(&target, source) {
+            return;
+        }
+        insert_beside(&target, &source.root);
+    } else if let Some(holder) = child.downcast_ref::<gtk::Box>() {
+        holder.append(&source.root);
+    }
+    state.tabs.set_selected_page(page);
+    *state.active.borrow_mut() = Some(source.clone());
+    source.terminal.grab_focus();
+    schedule_refresh(state);
 }
 
 fn rename_pane(
@@ -2819,6 +2994,26 @@ fn collect_rows(list: &gtk::ListBox) -> Vec<(String, String)> {
     out
 }
 
+fn set_theme(state: &Rc<AppState>, theme: &str) {
+    state.config.borrow_mut().theme = theme.to_string();
+    config::save(&state.config.borrow().clone());
+    apply_theme(state);
+}
+
+fn apply_theme(state: &Rc<AppState>) {
+    let theme = state.config.borrow().theme.clone();
+    let manager = adw::StyleManager::default();
+    match theme.as_str() {
+        "tech" | "dark" => manager.set_color_scheme(adw::ColorScheme::ForceDark),
+        _ => manager.set_color_scheme(adw::ColorScheme::Default),
+    }
+    for class in ["theme-simple", "theme-tech", "theme-dark"] {
+        state.window.remove_css_class(class);
+    }
+    state.window.add_css_class(&format!("theme-{theme}"));
+    apply_styles(state);
+}
+
 fn apply_styles(state: &Rc<AppState>) {
     let scale = state.config.borrow().scale_percent;
     apply_css(state, scale);
@@ -2836,6 +3031,7 @@ fn apply_css(state: &Rc<AppState>, scale_percent: f64) {
          .pane-toolbar button {{ min-height: {bh}px; min-width: {bw}px; padding: {bp}px 6px; }}\
          .server-chip {{ font-weight: 600; font-size: {ft}px; border-radius: 999px; }}\
          .pane-head {{ padding: {ph}px 8px; background: alpha(currentColor, 0.04); border-bottom: 1px solid alpha(currentColor, 0.05); }}\
+         .drop-target {{ outline: 2px solid alpha(currentColor, 0.45); outline-offset: -2px; }}\
          .pane-title {{ font-size: {pt}px; opacity: 0.75; }}\
          .dock-head {{ padding: {rp}px 10px; background: alpha(currentColor, 0.035); }}\
          .dock-actions {{ padding: 0 10px {ap}px 10px; background: transparent; }}\
@@ -2859,7 +3055,28 @@ fn apply_css(state: &Rc<AppState>, scale_percent: f64) {
         rh = (26.0 * s).round(),
         ft = (13.0 * s).round(),
     );
-    state.ui_provider.load_from_string(&css);
+    let theme_name = state.config.borrow().theme.clone();
+    let theme = theme_name.as_str();
+    let extra = match theme {
+        "tech" => {
+            ".termdeck.theme-tech .pane-toolbar, .termdeck.theme-tech .dock-head { background: #0d2038; border-color: #1b4a63; color: #8ff2e4; }\
+             .termdeck.theme-tech .dock-actions { background: transparent; }\
+             .termdeck.theme-tech .pane-head { background: #0a1b2e; border-color: #1b4a63; }\
+             .termdeck.theme-tech .preset-bar { background: #0a1a2b; border-top: 1px solid #1b4a63; }\
+             .termdeck.theme-tech .file-label { color: #d6ecff; }\
+             .termdeck.theme-tech button.pill { background: #123a4a; color: #6ff7e4; border: 1px solid #1dd6c0; }\
+             .termdeck.theme-tech .preset-button { background: #102d3a; color: #8ff7ea; }\
+             .termdeck.theme-tech headerbar { background: #060d16; }\
+             .termdeck.theme-tech list.navigation-sidebar row:hover { background: rgba(47, 216, 196, 0.12); }"
+        }
+        "dark" => {
+            ".termdeck.theme-dark .pane-toolbar, .termdeck.theme-dark .dock-head { background: alpha(white, 0.035); }\
+             .termdeck.theme-dark .pane-head { background: alpha(white, 0.04); }\
+             .termdeck.theme-dark .preset-bar { background: alpha(white, 0.03); }"
+        }
+        _ => "",
+    };
+    state.ui_provider.load_from_string(&(css + extra));
     state
         .dock_paned
         .set_position((340.0 * s).round() as i32);
@@ -3146,7 +3363,7 @@ fn open_settings(state: &Rc<AppState>) {
             working.borrow_mut().show_paste = paste_check.is_active();
             config::save(&working.borrow().clone());
             *state.config.borrow_mut() = working.borrow().clone();
-            apply_styles(&state);
+            apply_theme(&state);
             update_selection_buttons(&state);
             update_local_buttons(&state);
             fill_servers(&state);
