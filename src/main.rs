@@ -1490,15 +1490,33 @@ fn on_click_mods(row: &gtk::ListBoxRow, action: impl Fn(i32, bool) + 'static) {
 fn attach_drag(row: &gtk::ListBoxRow, payload: String) {
     let source = gtk::DragSource::new();
     source.set_actions(gdk::DragAction::COPY);
-    source.connect_prepare(move |_, _, _| {
+    let icon_row = row.clone();
+    source.connect_prepare(move |source, _, _| {
+        // Use the row itself as the drag image instead of the raw payload.
+        let paintable = gtk::WidgetPaintable::new(Some(&icon_row));
+        source.set_icon(Some(&paintable), 16, 16);
         Some(gdk::ContentProvider::for_value(&payload.to_value()))
     });
     row.add_controller(source);
 }
 
-fn attach_drop(widget: &impl IsA<gtk::Widget>, handler: impl Fn(String) + 'static) {
+fn attach_drop(widget: &(impl IsA<gtk::Widget> + Clone), handler: impl Fn(String) + 'static) {
     let target = gtk::DropTarget::new(glib::types::Type::STRING, gdk::DragAction::COPY);
+    let highlight: gtk::Widget = widget.clone().upcast();
+    target.connect_enter({
+        let highlight = highlight.clone();
+        move |_, _, _| {
+            highlight.add_css_class("drop-hover");
+            gdk::DragAction::COPY
+        }
+    });
+    target.connect_leave({
+        let highlight = highlight.clone();
+        move |_| highlight.remove_css_class("drop-hover")
+    });
+    let drop_highlight = highlight.clone();
     target.connect_drop(move |_, value, _, _| {
+        drop_highlight.remove_css_class("drop-hover");
         if let Ok(text) = value.get::<String>() {
             handler(text);
             true
@@ -2491,7 +2509,6 @@ fn update_local_buttons(state: &Rc<AppState>) {
 
 fn apply_action_visibility(state: &Rc<AppState>) {
     let config = state.config.borrow();
-    let ssh = ssh_endpoint(state).is_some();
     state.select_all_remote.set_visible(true);
     state.select_all_local.set_visible(true);
     state.download_sel.set_visible(config.show_download);
@@ -3071,6 +3088,7 @@ fn apply_css(state: &Rc<AppState>, scale_percent: f64) {
          .server-chip {{ font-weight: 600; font-size: {ft}px; border-radius: 999px; }}\
          .pane-head {{ padding: {ph}px 8px; background: alpha(currentColor, 0.04); border-bottom: 1px solid alpha(currentColor, 0.05); }}\
          .drop-target {{ outline: 2px solid alpha(currentColor, 0.45); outline-offset: -2px; }}\
+         .drop-hover {{ background: alpha(currentColor, 0.22); outline: 2px solid alpha(currentColor, 0.6); outline-offset: -2px; border-radius: 7px; }}\
          .pane-title {{ font-size: {pt}px; opacity: 0.75; }}\
          .dock-head {{ padding: {rp}px 10px; background: alpha(currentColor, 0.035); }}\
          .dock-actions {{ padding: 0 8px {ap}px 8px; background: transparent; }}\
