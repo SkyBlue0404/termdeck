@@ -1671,7 +1671,12 @@ fn apply_styles(state: &Rc<AppState>) {
 fn apply_css(state: &Rc<AppState>, scale_percent: f64) {
     let s = (scale_percent.clamp(50.0, 150.0)) / 100.0;
     let css = format!(
-        ".pane-toolbar {{ padding: {tp}px 10px; background: alpha(currentColor, 0.035); border-bottom: 1px solid alpha(currentColor, 0.06); }}\
+        ".termdeck {{ font-size: {ft}px; }}\
+         .termdeck headerbar {{ font-size: {ft}px; }}\
+         .termdeck headerbar button {{ min-height: {bh}px; min-width: {bw}px; }}\
+         .termdeck headerbar image {{ -gtk-icon-size: {ip}px; }}\
+         .termdeck tabbar {{ font-size: {ft}px; }}\
+         .pane-toolbar {{ padding: {tp}px 10px; background: alpha(currentColor, 0.035); border-bottom: 1px solid alpha(currentColor, 0.06); }}\
          .pane-toolbar button {{ min-height: {bh}px; min-width: {bw}px; padding: {bp}px 6px; }}\
          .server-chip {{ font-weight: 600; font-size: {ft}px; border-radius: 999px; }}\
          .pane-head {{ padding: {ph}px 8px; background: alpha(currentColor, 0.04); border-bottom: 1px solid alpha(currentColor, 0.05); }}\
@@ -1790,7 +1795,7 @@ fn open_settings(state: &Rc<AppState>) {
     ui_title.set_xalign(0.0);
     ui_title.add_css_class("heading");
     let font_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    font_line.append(&gtk::Label::new(Some("界面缩放 (%)")));
+    font_line.append(&gtk::Label::new(Some("UI 缩放 (%)")));
     font_line.append(&scale_spin);
 
     let servers_title = gtk::Label::new(Some("服务器"));
