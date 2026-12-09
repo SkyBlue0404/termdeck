@@ -178,6 +178,8 @@ struct AppState {
     transfer_tx: mpsc::Sender<String>,
     ui_provider: gtk::CssProvider,
     selected_remote: RefCell<HashSet<String>>,
+    select_all_remote: gtk::Button,
+    select_all_local: gtk::Button,
     download_sel: gtk::Button,
     delete_sel: gtk::Button,
     copy_sel: gtk::Button,
@@ -448,6 +450,9 @@ fn build_ui(app: &adw::Application) {
     local_header.append(&follow_switch);
     local_header.append(&local_refresh);
 
+    let select_all_local = gtk::Button::with_label("全选");
+    select_all_local.add_css_class("flat");
+    select_all_local.set_sensitive(false);
     let local_upload_sel = gtk::Button::with_label("上传");
     local_upload_sel.add_css_class("flat");
     local_upload_sel.set_sensitive(false);
@@ -471,6 +476,7 @@ fn build_ui(app: &adw::Application) {
     let local_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     local_actions.add_css_class("dock-actions");
     local_actions.set_halign(gtk::Align::Start);
+    local_actions.append(&select_all_local);
     local_actions.append(&local_upload_sel);
     local_actions.append(&local_delete_sel);
     local_actions.append(&local_copy_sel);
@@ -495,6 +501,9 @@ fn build_ui(app: &adw::Application) {
     let upload_button = gtk::Button::from_icon_name("document-send-symbolic");
     upload_button.add_css_class("flat");
     upload_button.set_tooltip_text(Some("上传文件到远程目录"));
+    let select_all_remote = gtk::Button::with_label("全选");
+    select_all_remote.add_css_class("flat");
+    select_all_remote.set_sensitive(false);
     let download_sel = gtk::Button::with_label("下载选中");
     download_sel.add_css_class("flat");
     download_sel.set_sensitive(false);
@@ -523,6 +532,7 @@ fn build_ui(app: &adw::Application) {
     let remote_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     remote_actions.add_css_class("dock-actions");
     remote_actions.set_halign(gtk::Align::Start);
+    remote_actions.append(&select_all_remote);
     remote_actions.append(&download_sel);
     remote_actions.append(&delete_sel);
     remote_actions.append(&copy_sel);
@@ -634,6 +644,8 @@ fn build_ui(app: &adw::Application) {
         transfer_tx,
         ui_provider,
         selected_remote: RefCell::new(HashSet::new()),
+        select_all_remote,
+        select_all_local,
         download_sel,
         delete_sel,
         copy_sel,
@@ -718,6 +730,16 @@ fn build_ui(app: &adw::Application) {
     upload_button.connect_clicked({
         let state = Rc::clone(&state);
         move |_| upload_to_remote(&state)
+    });
+    let remote_all = state.select_all_remote.clone();
+    remote_all.connect_clicked({
+        let state = Rc::clone(&state);
+        move |_| toggle_select_all_remote(&state)
+    });
+    let local_all = state.select_all_local.clone();
+    local_all.connect_clicked({
+        let state = Rc::clone(&state);
+        move |_| toggle_select_all_local(&state)
     });
     let download_button = state.download_sel.clone();
     download_button.connect_clicked({
@@ -1144,11 +1166,14 @@ fn insert_beside(target: &Rc<TerminalPane>, root: &gtk::Box) {
     let Some(parent) = target.root.parent() else {
         return;
     };
+    let orientation = parent
+        .downcast_ref::<gtk::Paned>()
+        .map(|paned| paned.orientation())
+        .unwrap_or(gtk::Orientation::Horizontal);
     let paned = gtk::Paned::builder()
-        .orientation(gtk::Orientation::Horizontal)
+        .orientation(orientation)
         .resize_start_child(true)
         .resize_end_child(true)
-        .position(520)
         .build();
     if let Some(outer) = parent.downcast_ref::<gtk::Paned>() {
         let target_widget: gtk::Widget = target.root.clone().upcast();
@@ -1165,6 +1190,18 @@ fn insert_beside(target: &Rc<TerminalPane>, root: &gtk::Box) {
         paned.set_start_child(Some(&target.root));
         paned.set_end_child(Some(root));
     }
+
+    let settle = paned.clone();
+    glib::idle_add_local_once(move || {
+        let size = if settle.orientation() == gtk::Orientation::Horizontal {
+            settle.width()
+        } else {
+            settle.height()
+        };
+        if size > 0 {
+            settle.set_position(size / 2);
+        }
+    });
 }
 
 fn close_holder_page(state: &Rc<AppState>, holder: &gtk::Widget) {
@@ -1378,7 +1415,8 @@ fn show_local(state: &Rc<AppState>) {
                 }
                 if shift && sel_state.local_anchor.get() >= 0 {
                     let to = row_for_index.index();
-                    select_local_range(&sel_state, sel_state.local_anchor.get(), to);
+                    let select = !check_toggle.is_active();
+                    select_local_range(&sel_state, sel_state.local_anchor.get(), to, select);
                     return;
                 }
                 let now = !check_toggle.is_active();
@@ -1412,7 +1450,8 @@ fn show_local(state: &Rc<AppState>) {
             on_click_mods(&row, move |_n_press, shift| {
                 if shift && sel_state.local_anchor.get() >= 0 {
                     let to = row_for_index.index();
-                    select_local_range(&sel_state, sel_state.local_anchor.get(), to);
+                    let select = !check_toggle.is_active();
+                    select_local_range(&sel_state, sel_state.local_anchor.get(), to, select);
                     return;
                 }
                 let now = !check_toggle.is_active();
@@ -1433,6 +1472,7 @@ fn show_local(state: &Rc<AppState>) {
         }
         state.local_list.append(&row);
     }
+    update_local_buttons(state);
 }
 
 fn refresh_remote(state: &Rc<AppState>) -> bool {
@@ -1543,7 +1583,8 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
                 }
                 if shift && sel_state.remote_anchor.get() >= 0 {
                     let to = row_for_index.index();
-                    select_remote_range(&sel_state, sel_state.remote_anchor.get(), to);
+                    let select = !check_toggle.is_active();
+                    select_remote_range(&sel_state, sel_state.remote_anchor.get(), to, select);
                     return;
                 }
                 let now = !check_toggle.is_active();
@@ -1576,7 +1617,8 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
             on_click_mods(&row, move |_n_press, shift| {
                 if shift && sel_state.remote_anchor.get() >= 0 {
                     let to = row_for_index.index();
-                    select_remote_range(&sel_state, sel_state.remote_anchor.get(), to);
+                    let select = !check_toggle.is_active();
+                    select_remote_range(&sel_state, sel_state.remote_anchor.get(), to, select);
                     return;
                 }
                 let now = !check_toggle.is_active();
@@ -1596,6 +1638,7 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
         }
         state.remote_list.append(&row);
     }
+    update_selection_buttons(state);
     true
 }
 
@@ -1820,34 +1863,42 @@ fn spec_from_server(server: &Server) -> SessionSpec {
     }
 }
 
-fn select_remote_range(state: &Rc<AppState>, from: i32, to: i32) {
+fn select_remote_range(state: &Rc<AppState>, from: i32, to: i32, select: bool) {
     let (low, high) = if from <= to { (from, to) } else { (to, from) };
     let mut selected = state.selected_remote.borrow_mut();
     for index in low..=high {
         let Some(row) = state.remote_list.row_at_index(index) else { continue };
         let key = row.as_ptr() as usize;
         if let Some(check) = state.remote_checks.borrow().get(&key) {
-            check.set_active(true);
+            check.set_active(select);
         }
         if let Some(path) = state.row_paths.borrow().get(&key) {
-            selected.insert(path.clone());
+            if select {
+                selected.insert(path.clone());
+            } else {
+                selected.remove(path);
+            }
         }
     }
     drop(selected);
     update_selection_buttons(state);
 }
 
-fn select_local_range(state: &Rc<AppState>, from: i32, to: i32) {
+fn select_local_range(state: &Rc<AppState>, from: i32, to: i32, select: bool) {
     let (low, high) = if from <= to { (from, to) } else { (to, from) };
     let mut selected = state.local_selected.borrow_mut();
     for index in low..=high {
         let Some(row) = state.local_list.row_at_index(index) else { continue };
         let key = row.as_ptr() as usize;
         if let Some(check) = state.local_checks.borrow().get(&key) {
-            check.set_active(true);
+            check.set_active(select);
         }
         if let Some(path) = state.local_row_paths.borrow().get(&key) {
-            selected.insert(path.clone());
+            if select {
+                selected.insert(path.clone());
+            } else {
+                selected.remove(path);
+            }
         }
     }
     drop(selected);
@@ -2129,6 +2180,50 @@ fn paste_into_remote(state: &Rc<AppState>) {
     update_selection_buttons(state);
 }
 
+fn all_remote_selected(state: &Rc<AppState>) -> bool {
+    let total = state.row_paths.borrow().len();
+    total > 0 && state.selected_remote.borrow().len() >= total
+}
+
+fn all_local_selected(state: &Rc<AppState>) -> bool {
+    let total = state.local_row_paths.borrow().len();
+    total > 0 && state.local_selected.borrow().len() >= total
+}
+
+fn toggle_select_all_remote(state: &Rc<AppState>) {
+    let select = !all_remote_selected(state);
+    let mut selected = state.selected_remote.borrow_mut();
+    for check in state.remote_checks.borrow().values() {
+        check.set_active(select);
+    }
+    for path in state.row_paths.borrow().values() {
+        if select {
+            selected.insert(path.clone());
+        } else {
+            selected.remove(path);
+        }
+    }
+    drop(selected);
+    update_selection_buttons(state);
+}
+
+fn toggle_select_all_local(state: &Rc<AppState>) {
+    let select = !all_local_selected(state);
+    let mut selected = state.local_selected.borrow_mut();
+    for check in state.local_checks.borrow().values() {
+        check.set_active(select);
+    }
+    for path in state.local_row_paths.borrow().values() {
+        if select {
+            selected.insert(path.clone());
+        } else {
+            selected.remove(path);
+        }
+    }
+    drop(selected);
+    update_local_buttons(state);
+}
+
 fn update_selection_buttons(state: &Rc<AppState>) {
     let count = state.selected_remote.borrow().len();
     state.download_sel.set_label(&format!("下载 ({count})"));
@@ -2143,6 +2238,14 @@ fn update_selection_buttons(state: &Rc<AppState>) {
     let clip_count = clip.as_ref().map(|(paths, _)| paths.len()).unwrap_or(0);
     state.paste_sel.set_label(&format!("粘贴 ({clip_count})"));
     state.paste_sel.set_sensitive(clip_count > 0);
+    state.select_all_remote.set_label(if all_remote_selected(state) {
+        "全不选"
+    } else {
+        "全选"
+    });
+    state
+        .select_all_remote
+        .set_sensitive(!state.row_paths.borrow().is_empty());
     apply_action_visibility(state);
 }
 
@@ -2161,12 +2264,22 @@ fn update_local_buttons(state: &Rc<AppState>) {
     let clip_count = clip.as_ref().map(|(paths, _)| paths.len()).unwrap_or(0);
     state.local_paste_sel.set_label(&format!("粘贴 ({clip_count})"));
     state.local_paste_sel.set_sensitive(clip_count > 0);
+    state.select_all_local.set_label(if all_local_selected(state) {
+        "全不选"
+    } else {
+        "全选"
+    });
+    state
+        .select_all_local
+        .set_sensitive(!state.local_row_paths.borrow().is_empty());
     apply_action_visibility(state);
 }
 
 fn apply_action_visibility(state: &Rc<AppState>) {
     let config = state.config.borrow();
     let ssh = ssh_endpoint(state).is_some();
+    state.select_all_remote.set_visible(ssh);
+    state.select_all_local.set_visible(true);
     state.download_sel.set_visible(ssh && config.show_download);
     state.delete_sel.set_visible(ssh && config.show_delete);
     state.copy_sel.set_visible(ssh && config.show_copy);
