@@ -7,7 +7,7 @@
 mod config;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -180,6 +180,9 @@ struct AppState {
     selected_remote: RefCell<HashSet<String>>,
     download_sel: gtk::Button,
     delete_sel: gtk::Button,
+    paste_sel: gtk::Button,
+    clipboard: RefCell<Option<(Vec<String>, bool)>>,
+    row_paths: RefCell<HashMap<usize, String>>,
     dock_paned: gtk::Paned,
 }
 
@@ -394,9 +397,12 @@ fn build_ui(app: &adw::Application) {
     download_sel.set_visible(false);
     let delete_sel = gtk::Button::with_label("删除选中");
     delete_sel.add_css_class("flat");
-    delete_sel.add_css_class("destructive-action");
     delete_sel.set_sensitive(false);
     delete_sel.set_visible(false);
+    let paste_sel = gtk::Button::with_label("粘贴");
+    paste_sel.add_css_class("flat");
+    paste_sel.set_sensitive(false);
+    paste_sel.set_visible(false);
     let remote_top = gtk::Box::new(gtk::Orientation::Horizontal, 4);
     remote_top.add_css_class("dock-head");
     remote_top.append(&remote_path);
@@ -407,6 +413,7 @@ fn build_ui(app: &adw::Application) {
     remote_actions.set_halign(gtk::Align::Start);
     remote_actions.append(&download_sel);
     remote_actions.append(&delete_sel);
+    remote_actions.append(&paste_sel);
     let remote_header = gtk::Box::new(gtk::Orientation::Vertical, 0);
     remote_header.append(&remote_top);
     remote_header.append(&remote_actions);
@@ -514,6 +521,9 @@ fn build_ui(app: &adw::Application) {
         selected_remote: RefCell::new(HashSet::new()),
         download_sel,
         delete_sel,
+        paste_sel,
+        clipboard: RefCell::new(None),
+        row_paths: RefCell::new(HashMap::new()),
         dock_paned: terminal_area.clone(),
     });
     apply_styles(&state);
@@ -524,7 +534,7 @@ fn build_ui(app: &adw::Application) {
         move || {
             while let Ok(message) = transfer_rx.try_recv() {
                 alert(&window, "传输完成", &message);
-                if message.starts_with("已删除") {
+                if message.starts_with("已删除") || message.starts_with("已粘贴") {
                     refresh_remote(&state);
                 }
             }
@@ -585,6 +595,11 @@ fn build_ui(app: &adw::Application) {
         let state = Rc::clone(&state);
         move |_| delete_selected(&state)
     });
+    let paste_button = state.paste_sel.clone();
+    paste_button.connect_clicked({
+        let state = Rc::clone(&state);
+        move |_| paste_into_remote(&state)
+    });
     update_selection_buttons(&state);
 
     // Drag a local file onto the remote list to upload, a remote file onto
@@ -598,6 +613,23 @@ fn build_ui(app: &adw::Application) {
             }
         }
     });
+    let remote_menu = gtk::GestureClick::new();
+    remote_menu.set_button(3);
+    remote_menu.set_propagation_phase(gtk::PropagationPhase::Capture);
+    remote_menu.connect_pressed({
+        let state = Rc::clone(&state);
+        move |_, _, x, y| {
+            if let Some(row) = state.remote_list.row_at_y(y as i32) {
+                let key = row.as_ptr() as usize;
+                let path = state.row_paths.borrow().get(&key).cloned();
+                if let Some(path) = path {
+                    show_file_menu(&state, &path, x, y);
+                }
+            }
+        }
+    });
+    remote_list.add_controller(remote_menu);
+
     attach_drop(&local_list, {
         let state = Rc::clone(&state);
         move |payload| {
@@ -753,6 +785,7 @@ fn attach_menu(row: &gtk::ListBoxRow, items: Vec<(&str, Box<dyn Fn()>)>) {
     popover.set_child(Some(&box_));
     let gesture = gtk::GestureClick::new();
     gesture.set_button(3);
+    gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
     let menu = popover.clone();
     let row_for_menu = row.clone();
     gesture.connect_pressed(move |_, _, x, y| {
@@ -769,6 +802,9 @@ fn on_click(row: &gtk::ListBoxRow, action: impl Fn() + 'static) {
     let gesture = gtk::GestureClick::new();
     gesture.set_button(1);
     gesture.connect_released(move |gesture, _, _, _| {
+        if gesture.current_button() != 1 {
+            return;
+        }
         gesture.set_state(gtk::EventSequenceState::Claimed);
         action();
     });
@@ -927,6 +963,7 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
     state.remote_path.set_text(&format!("远程 · {cwd}"));
 
     state.selected_remote.borrow_mut().clear();
+    state.row_paths.borrow_mut().clear();
     update_selection_buttons(state);
 
     for line in lines {
@@ -946,6 +983,10 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
                 refresh_remote(&state);
             });
         } else {
+            state
+                .row_paths
+                .borrow_mut()
+                .insert(row.as_ptr() as usize, path.clone());
             let check = gtk::CheckButton::new();
             check.set_active(false);
             check.set_can_target(false);
@@ -969,26 +1010,6 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
                 update_selection_buttons(&sel_state);
             });
 
-            let menu_state = Rc::clone(state);
-            let menu_control = control.clone();
-            let menu_dest = dest.clone();
-            let menu_path = path.clone();
-            attach_menu(
-                &row,
-                vec![(
-                    "下载到本地目录",
-                    Box::new(move || {
-                        let target = menu_state.local_cwd.borrow().clone();
-                        download(
-                            &menu_state,
-                            &menu_control,
-                            &menu_dest,
-                            &menu_path,
-                            std::path::Path::new(&target),
-                        )
-                    }),
-                )],
-            );
             attach_drag(&row, format!("remote:{path}"));
         }
         state.remote_list.append(&row);
@@ -1220,30 +1241,91 @@ fn spec_from_server(server: &Server) -> SessionSpec {
     }
 }
 
-fn update_selection_buttons(state: &Rc<AppState>) {
-    let count = state.selected_remote.borrow().len();
-    let connected = ssh_endpoint(state).is_some();
-    state.download_sel.set_label(&format!("下载 ({count})"));
-    state.delete_sel.set_label(&format!("删除 ({count})"));
-    state.download_sel.set_visible(connected);
-    state.delete_sel.set_visible(connected);
-    state.download_sel.set_sensitive(count > 0);
-    state.delete_sel.set_sensitive(count > 0);
+fn show_file_menu(state: &Rc<AppState>, path: &str, x: f64, y: f64) {
+    let popover = gtk::Popover::new();
+    let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let add = |label: &str, action: Box<dyn Fn()>| {
+        let button = gtk::Button::with_label(label);
+        button.add_css_class("flat");
+        let popover = popover.clone();
+        button.connect_clicked(move |_| {
+            popover.popdown();
+            action();
+        });
+        box_.append(&button);
+    };
+
+    let download_state = Rc::clone(state);
+    let download_path = path.to_string();
+    add(
+        "下载到本地目录",
+        Box::new(move || {
+            let target = download_state.local_cwd.borrow().clone();
+            if let Some((control, dest)) = ssh_endpoint(&download_state) {
+                download(
+                    &download_state,
+                    &control,
+                    &dest,
+                    &download_path,
+                    std::path::Path::new(&target),
+                );
+            }
+        }),
+    );
+
+    let copy_state = Rc::clone(state);
+    let copy_path = path.to_string();
+    add(
+        "复制",
+        Box::new(move || {
+            let paths = selected_or(&copy_state, &copy_path);
+            set_clipboard(&copy_state, paths, false);
+        }),
+    );
+
+    let cut_state = Rc::clone(state);
+    let cut_path = path.to_string();
+    add(
+        "剪切",
+        Box::new(move || {
+            let paths = selected_or(&cut_state, &cut_path);
+            set_clipboard(&cut_state, paths, true);
+        }),
+    );
+
+    let delete_state = Rc::clone(state);
+    let delete_path = path.to_string();
+    add(
+        "删除",
+        Box::new(move || {
+            let paths = selected_or(&delete_state, &delete_path);
+            delete_paths(&delete_state, paths);
+        }),
+    );
+
+    popover.set_child(Some(&box_));
+    popover.set_parent(&state.remote_list);
+    let rect = gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+    popover.set_pointing_to(Some(&rect));
+    popover.popup();
+    popover.connect_closed(|popover| popover.unparent());
 }
 
-fn download_selected(state: &Rc<AppState>) {
-    let Some((control, dest)) = ssh_endpoint(state) else {
-        return;
-    };
-    let target = state.local_cwd.borrow().clone();
-    let paths: Vec<String> = state.selected_remote.borrow().iter().cloned().collect();
-    for path in paths {
-        download(state, &control, &dest, &path, std::path::Path::new(&target));
+fn selected_or(state: &Rc<AppState>, path: &str) -> Vec<String> {
+    let selected = state.selected_remote.borrow();
+    if selected.contains(path) {
+        selected.iter().cloned().collect()
+    } else {
+        vec![path.to_string()]
     }
 }
 
-fn delete_selected(state: &Rc<AppState>) {
-    let paths: Vec<String> = state.selected_remote.borrow().iter().cloned().collect();
+fn set_clipboard(state: &Rc<AppState>, paths: Vec<String>, cut: bool) {
+    *state.clipboard.borrow_mut() = Some((paths, cut));
+    update_selection_buttons(state);
+}
+
+fn delete_paths(state: &Rc<AppState>, paths: Vec<String>) {
     if paths.is_empty() {
         return;
     }
@@ -1261,6 +1343,80 @@ fn delete_selected(state: &Rc<AppState>) {
         }
     });
     dialog.present(Some(&window));
+}
+
+fn paste_into_remote(state: &Rc<AppState>) {
+    let Some((control, dest)) = ssh_endpoint(state) else {
+        return;
+    };
+    let Some((paths, cut)) = state.clipboard.borrow().clone() else {
+        return;
+    };
+    let cwd = state.remote_cwd.borrow().clone();
+    let quoted: Vec<String> = paths.iter().map(|path| shell_quote(path)).collect();
+    let command = if cut {
+        format!(
+            "cd -- {} && mv -f -- {} .",
+            shell_quote(&cwd),
+            quoted.join(" ")
+        )
+    } else {
+        format!(
+            "cd -- {} && cp -a -- {} .",
+            shell_quote(&cwd),
+            quoted.join(" ")
+        )
+    };
+    let count = paths.len();
+    let tx = state.transfer_tx.clone();
+    std::thread::spawn(move || {
+        let output = std::process::Command::new("ssh")
+            .args(["-S", &control, "-T", &dest, "--", &command])
+            .output();
+        let message = match output {
+            Ok(output) if output.status.success() => format!("已粘贴 {count} 个文件"),
+            Ok(output) => format!(
+                "粘贴失败：{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(err) => format!("粘贴失败：{err}"),
+        };
+        let _ = tx.send(message);
+    });
+    *state.clipboard.borrow_mut() = None;
+    update_selection_buttons(state);
+}
+
+fn update_selection_buttons(state: &Rc<AppState>) {
+    let count = state.selected_remote.borrow().len();
+    let connected = ssh_endpoint(state).is_some();
+    state.download_sel.set_label(&format!("下载 ({count})"));
+    state.delete_sel.set_label(&format!("删除 ({count})"));
+    state.download_sel.set_visible(connected);
+    state.delete_sel.set_visible(connected);
+    state.download_sel.set_sensitive(count > 0);
+    state.delete_sel.set_sensitive(count > 0);
+    let clip = state.clipboard.borrow();
+    let clip_count = clip.as_ref().map(|(paths, _)| paths.len()).unwrap_or(0);
+    state.paste_sel.set_visible(connected);
+    state.paste_sel.set_label(&format!("粘贴 ({clip_count})"));
+    state.paste_sel.set_sensitive(clip_count > 0);
+}
+
+fn download_selected(state: &Rc<AppState>) {
+    let Some((control, dest)) = ssh_endpoint(state) else {
+        return;
+    };
+    let target = state.local_cwd.borrow().clone();
+    let paths: Vec<String> = state.selected_remote.borrow().iter().cloned().collect();
+    for path in paths {
+        download(state, &control, &dest, &path, std::path::Path::new(&target));
+    }
+}
+
+fn delete_selected(state: &Rc<AppState>) {
+    let paths: Vec<String> = state.selected_remote.borrow().iter().cloned().collect();
+    delete_paths(state, paths);
 }
 
 fn perform_delete(state: &Rc<AppState>, paths: &[String]) {
