@@ -166,6 +166,25 @@ fn attach_field(grid: &gtk::Grid, label: &str, widget: &impl IsA<gtk::Widget>, r
     grid.attach(widget, 1, row, 1, 1);
 }
 
+fn row_title_label(row: &gtk::ListBoxRow) -> Option<gtk::Label> {
+    fn walk(widget: &gtk::Widget) -> Option<gtk::Label> {
+        if let Ok(label) = widget.clone().downcast::<gtk::Label>() {
+            if label.has_css_class("preview-title") {
+                return Some(label);
+            }
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            if let Some(found) = walk(&current) {
+                return Some(found);
+            }
+            child = current.next_sibling();
+        }
+        None
+    }
+    row.child().and_then(|child| walk(&child))
+}
+
 pub(crate) fn open_settings(state: &Rc<AppState>) {
     let working = Rc::new(RefCell::new(state.config.borrow().clone()));
 
@@ -265,10 +284,13 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         })
     };
 
+    let server_refreshing = Rc::new(Cell::new(false));
     let refresh_servers_list = {
         let servers_data = Rc::clone(&servers_data);
         let servers_list = servers_list.clone();
+        let server_refreshing = Rc::clone(&server_refreshing);
         Rc::new(move || {
+            server_refreshing.set(true);
             while let Some(row) = servers_list.row_at_index(0) {
                 servers_list.remove(&row);
             }
@@ -308,6 +330,7 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
                 row.set_child(Some(&line));
                 servers_list.append(&row);
             }
+            server_refreshing.set(false);
         })
     };
 
@@ -323,7 +346,11 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         let s_port = s_port.clone();
         let s_user = s_user.clone();
         let s_pass = s_pass.clone();
+        let server_refreshing = Rc::clone(&server_refreshing);
         move |_, row| {
+            if server_refreshing.get() {
+                return;
+            }
             commit_server();
             let Some(row) = row else {
                 current_server.set(-1);
@@ -385,7 +412,7 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
     }
     s_name.connect_changed({
         let commit_server = Rc::clone(&commit_server);
-        let refresh_servers_list = Rc::clone(&refresh_servers_list);
+        let servers_data = Rc::clone(&servers_data);
         let current_server = Rc::clone(&current_server);
         let servers_list = servers_list.clone();
         let server_loading = Rc::clone(&server_loading);
@@ -395,10 +422,23 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
             }
             commit_server();
             let index = current_server.get();
-            if index >= 0 {
-                refresh_servers_list();
-                if let Some(row) = servers_list.row_at_index(index) {
-                    servers_list.select_row(Some(&row));
+            if index < 0 {
+                return;
+            }
+            let text = servers_data
+                .borrow()
+                .get(index as usize)
+                .map(|server| {
+                    if server.name.trim().is_empty() {
+                        "(未命名)".to_string()
+                    } else {
+                        server.name.clone()
+                    }
+                })
+                .unwrap_or_default();
+            if let Some(row) = servers_list.row_at_index(index) {
+                if let Some(label) = row_title_label(&row) {
+                    label.set_text(&text);
                 }
             }
         }
@@ -413,6 +453,7 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
     let presets: Rc<RefCell<Vec<Preset>>> = Rc::new(RefCell::new(Vec::new()));
     let current_preset = Rc::new(Cell::new(-1i32));
     let loading = Rc::new(Cell::new(false));
+    let refreshing = Rc::new(Cell::new(false));
     let current_group = Rc::new(Cell::new(0usize));
 
     let commands_list = gtk::ListBox::new();
@@ -480,7 +521,11 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         let presets = Rc::clone(&presets);
         let commands_list = commands_list.clone();
         let refresh_slot = Rc::clone(&refresh_slot);
+        let refreshing = Rc::clone(&refreshing);
+        let commit_editor = Rc::clone(&commit_editor);
+        let current_preset = Rc::clone(&current_preset);
         Rc::new(move || {
+            refreshing.set(true);
             while let Some(row) = commands_list.row_at_index(0) {
                 commands_list.remove(&row);
             }
@@ -528,10 +573,14 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
                     let presets = Rc::clone(&presets);
                     let refresh_slot = Rc::clone(&refresh_slot);
                     let commands_list = commands_list.clone();
+                    let commit_editor = Rc::clone(&commit_editor);
+                    let current_preset = Rc::clone(&current_preset);
                     move |_| {
                         if index == 0 {
                             return;
                         }
+                        commit_editor();
+                        current_preset.set(-1);
                         presets.borrow_mut().swap(index, index - 1);
                         if let Some(refresh) = refresh_slot.borrow().as_ref() {
                             refresh();
@@ -545,6 +594,8 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
                     let presets = Rc::clone(&presets);
                     let refresh_slot = Rc::clone(&refresh_slot);
                     let commands_list = commands_list.clone();
+                    let commit_editor = Rc::clone(&commit_editor);
+                    let current_preset = Rc::clone(&current_preset);
                     move |_| {
                         {
                             let len = presets.borrow().len();
@@ -552,6 +603,8 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
                                 return;
                             }
                         }
+                        commit_editor();
+                        current_preset.set(-1);
                         presets.borrow_mut().swap(index, index + 1);
                         if let Some(refresh) = refresh_slot.borrow().as_ref() {
                             refresh();
@@ -565,7 +618,11 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
                     let presets = Rc::clone(&presets);
                     let refresh_slot = Rc::clone(&refresh_slot);
                     let commands_list = commands_list.clone();
+                    let commit_editor = Rc::clone(&commit_editor);
+                    let current_preset = Rc::clone(&current_preset);
                     move |_| {
+                        commit_editor();
+                        current_preset.set(-1);
                         {
                             let mut presets = presets.borrow_mut();
                             if index < presets.len() {
@@ -595,6 +652,8 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
                     let presets = Rc::clone(&presets);
                     let refresh_slot = Rc::clone(&refresh_slot);
                     let commands_list = commands_list.clone();
+                    let commit_editor = Rc::clone(&commit_editor);
+                    let current_preset = Rc::clone(&current_preset);
                     move |payload| {
                         let Some(from) = payload.strip_prefix("cmd:") else {
                             return;
@@ -605,6 +664,8 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
                         if from == index {
                             return;
                         }
+                        commit_editor();
+                        current_preset.set(-1);
                         let item = {
                             let mut presets = presets.borrow_mut();
                             if from >= presets.len() {
@@ -624,6 +685,7 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
                 });
                 commands_list.append(&row);
             }
+            refreshing.set(false);
         })
     };
     *refresh_slot.borrow_mut() = Some(Rc::clone(&refresh_list));
@@ -636,7 +698,11 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         let presets = Rc::clone(&presets);
         let refresh_slot = Rc::clone(&refresh_slot);
         let commands_list = commands_list.clone();
+        let commit_editor = Rc::clone(&commit_editor);
+        let current_preset = Rc::clone(&current_preset);
         move |_| {
+            commit_editor();
+            current_preset.set(-1);
             presets.borrow_mut().push(Preset {
                 label: String::new(),
                 command: String::new(),
@@ -720,7 +786,11 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         let loading = Rc::clone(&loading);
         let name_entry = name_entry.clone();
         let command_buffer = command_buffer.clone();
+        let refreshing = Rc::clone(&refreshing);
         move |_, row| {
+            if refreshing.get() {
+                return;
+            }
             commit_editor();
             match row {
                 Some(row) => {
@@ -751,7 +821,7 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
     // Edits are written back as they happen.
     name_entry.connect_changed({
         let commit_editor = Rc::clone(&commit_editor);
-        let refresh_list = Rc::clone(&refresh_list);
+        let presets = Rc::clone(&presets);
         let current_preset = Rc::clone(&current_preset);
         let commands_list = commands_list.clone();
         let loading = Rc::clone(&loading);
@@ -761,11 +831,25 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
             }
             commit_editor();
             let index = current_preset.get();
-            if index >= 0 {
-                refresh_list();
-                if let Some(row) = commands_list.row_at_index(index) {
-                    loading.set(false);
-                    commands_list.select_row(Some(&row));
+            if index < 0 {
+                return;
+            }
+            let text = {
+                let presets = presets.borrow();
+                presets
+                    .get(index as usize)
+                    .map(|preset| {
+                        if preset.label.trim().is_empty() {
+                            "(未命名)".to_string()
+                        } else {
+                            preset.label.clone()
+                        }
+                    })
+                    .unwrap_or_default()
+            };
+            if let Some(row) = commands_list.row_at_index(index) {
+                if let Some(label) = row_title_label(&row) {
+                    label.set_text(&text);
                 }
             }
         }
@@ -930,7 +1014,11 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         let servers_data = Rc::clone(&servers_data);
         let refresh_servers_list = Rc::clone(&refresh_servers_list);
         let servers_list = servers_list.clone();
+        let commit_server = Rc::clone(&commit_server);
+        let current_server = Rc::clone(&current_server);
         move |_| {
+            commit_server();
+            current_server.set(-1);
             servers_data.borrow_mut().push(Server {
                 name: String::new(),
                 kind: "ssh".into(),
@@ -953,11 +1041,14 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         let current_server = Rc::clone(&current_server);
         let refresh_servers_list = Rc::clone(&refresh_servers_list);
         let servers_list = servers_list.clone();
+        let commit_server = Rc::clone(&commit_server);
         move |_| {
             let index = current_server.get();
             if index < 0 {
                 return;
             }
+            commit_server();
+            current_server.set(-1);
             {
                 let mut servers = servers_data.borrow_mut();
                 if (index as usize) < servers.len() {
