@@ -180,7 +180,16 @@ struct AppState {
     selected_remote: RefCell<HashSet<String>>,
     download_sel: gtk::Button,
     delete_sel: gtk::Button,
+    copy_sel: gtk::Button,
+    cut_sel: gtk::Button,
     paste_sel: gtk::Button,
+    local_upload_sel: gtk::Button,
+    local_delete_sel: gtk::Button,
+    local_copy_sel: gtk::Button,
+    local_cut_sel: gtk::Button,
+    local_paste_sel: gtk::Button,
+    local_selected: RefCell<HashSet<String>>,
+    local_clipboard: RefCell<Option<(Vec<String>, bool)>>,
     clipboard: RefCell<Option<(Vec<String>, bool)>>,
     row_paths: RefCell<HashMap<usize, String>>,
     dock_paned: gtk::Paned,
@@ -373,6 +382,35 @@ fn build_ui(app: &adw::Application) {
     local_header.append(&follow_switch);
     local_header.append(&local_refresh);
 
+    let local_upload_sel = gtk::Button::with_label("上传");
+    local_upload_sel.add_css_class("flat");
+    local_upload_sel.set_sensitive(false);
+    local_upload_sel.set_visible(false);
+    let local_delete_sel = gtk::Button::with_label("删除");
+    local_delete_sel.add_css_class("flat");
+    local_delete_sel.set_sensitive(false);
+    local_delete_sel.set_visible(false);
+    let local_copy_sel = gtk::Button::with_label("复制");
+    local_copy_sel.add_css_class("flat");
+    local_copy_sel.set_sensitive(false);
+    local_copy_sel.set_visible(false);
+    let local_cut_sel = gtk::Button::with_label("剪切");
+    local_cut_sel.add_css_class("flat");
+    local_cut_sel.set_sensitive(false);
+    local_cut_sel.set_visible(false);
+    let local_paste_sel = gtk::Button::with_label("粘贴");
+    local_paste_sel.add_css_class("flat");
+    local_paste_sel.set_sensitive(false);
+    local_paste_sel.set_visible(false);
+    let local_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    local_actions.add_css_class("dock-actions");
+    local_actions.set_halign(gtk::Align::Start);
+    local_actions.append(&local_upload_sel);
+    local_actions.append(&local_delete_sel);
+    local_actions.append(&local_copy_sel);
+    local_actions.append(&local_cut_sel);
+    local_actions.append(&local_paste_sel);
+
     let local_list = gtk::ListBox::new();
     local_list.add_css_class("navigation-sidebar");
     local_list.set_activate_on_single_click(true);
@@ -399,6 +437,14 @@ fn build_ui(app: &adw::Application) {
     delete_sel.add_css_class("flat");
     delete_sel.set_sensitive(false);
     delete_sel.set_visible(false);
+    let copy_sel = gtk::Button::with_label("复制");
+    copy_sel.add_css_class("flat");
+    copy_sel.set_sensitive(false);
+    copy_sel.set_visible(false);
+    let cut_sel = gtk::Button::with_label("剪切");
+    cut_sel.add_css_class("flat");
+    cut_sel.set_sensitive(false);
+    cut_sel.set_visible(false);
     let paste_sel = gtk::Button::with_label("粘贴");
     paste_sel.add_css_class("flat");
     paste_sel.set_sensitive(false);
@@ -413,6 +459,8 @@ fn build_ui(app: &adw::Application) {
     remote_actions.set_halign(gtk::Align::Start);
     remote_actions.append(&download_sel);
     remote_actions.append(&delete_sel);
+    remote_actions.append(&copy_sel);
+    remote_actions.append(&cut_sel);
     remote_actions.append(&paste_sel);
     let remote_header = gtk::Box::new(gtk::Orientation::Vertical, 0);
     remote_header.append(&remote_top);
@@ -428,6 +476,7 @@ fn build_ui(app: &adw::Application) {
 
     let local_section = gtk::Box::new(gtk::Orientation::Vertical, 0);
     local_section.append(&local_header);
+    local_section.append(&local_actions);
     local_section.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     local_section.append(&local_scroller);
 
@@ -521,7 +570,16 @@ fn build_ui(app: &adw::Application) {
         selected_remote: RefCell::new(HashSet::new()),
         download_sel,
         delete_sel,
+        copy_sel,
+        cut_sel,
         paste_sel,
+        local_upload_sel,
+        local_delete_sel,
+        local_copy_sel,
+        local_cut_sel,
+        local_paste_sel,
+        local_selected: RefCell::new(HashSet::new()),
+        local_clipboard: RefCell::new(None),
         clipboard: RefCell::new(None),
         row_paths: RefCell::new(HashMap::new()),
         dock_paned: terminal_area.clone(),
@@ -533,9 +591,13 @@ fn build_ui(app: &adw::Application) {
         let state = Rc::clone(&state);
         move || {
             while let Ok(message) = transfer_rx.try_recv() {
-                alert(&window, "传输完成", &message);
-                if message.starts_with("已删除") || message.starts_with("已粘贴") {
+                if message.starts_with("已删除") {
                     refresh_remote(&state);
+                } else {
+                    alert(&window, "传输完成", &message);
+                    if message.starts_with("已粘贴") {
+                        refresh_remote(&state);
+                    }
                 }
             }
             glib::ControlFlow::Continue
@@ -599,6 +661,41 @@ fn build_ui(app: &adw::Application) {
     paste_button.connect_clicked({
         let state = Rc::clone(&state);
         move |_| paste_into_remote(&state)
+    });
+    let copy_button = state.copy_sel.clone();
+    copy_button.connect_clicked({
+        let state = Rc::clone(&state);
+        move |_| copy_remote_selection(&state, false)
+    });
+    let cut_button = state.cut_sel.clone();
+    cut_button.connect_clicked({
+        let state = Rc::clone(&state);
+        move |_| copy_remote_selection(&state, true)
+    });
+    let upload_sel_button = state.local_upload_sel.clone();
+    upload_sel_button.connect_clicked({
+        let state = Rc::clone(&state);
+        move |_| upload_selected(&state)
+    });
+    let local_delete_button = state.local_delete_sel.clone();
+    local_delete_button.connect_clicked({
+        let state = Rc::clone(&state);
+        move |_| delete_local_selected(&state)
+    });
+    let local_copy_button = state.local_copy_sel.clone();
+    local_copy_button.connect_clicked({
+        let state = Rc::clone(&state);
+        move |_| copy_local_selection(&state, false)
+    });
+    let local_cut_button = state.local_cut_sel.clone();
+    local_cut_button.connect_clicked({
+        let state = Rc::clone(&state);
+        move |_| copy_local_selection(&state, true)
+    });
+    let local_paste_button = state.local_paste_sel.clone();
+    local_paste_button.connect_clicked({
+        let state = Rc::clone(&state);
+        move |_| paste_into_local(&state)
     });
     update_selection_buttons(&state);
 
@@ -850,6 +947,8 @@ fn ssh_endpoint(state: &Rc<AppState>) -> Option<(String, String)> {
 
 fn show_local(state: &Rc<AppState>) {
     clear_list(&state.local_list);
+    state.local_selected.borrow_mut().clear();
+    update_local_buttons(state);
     let cwd = state.local_cwd.borrow().clone();
     state.local_path.set_text(&format!("本地 · {cwd}"));
 
@@ -886,20 +985,44 @@ fn show_local(state: &Rc<AppState>) {
                 *state.local_cwd.borrow_mut() = path.clone();
                 show_local(&state);
             });
-        } else if ssh_endpoint(state).is_some() {
+        } else {
             let path = path.to_string_lossy().to_string();
-            let upload_path = path.clone();
-            attach_menu(
-                &row,
-                vec![(
-                    "上传到远程目录",
-                    Box::new({
-                        let state = Rc::clone(state);
-                        move || upload_path_now(&state, &upload_path)
-                    }),
-                )],
-            );
-            attach_drag(&row, format!("local:{path}"));
+            let check = gtk::CheckButton::new();
+            check.set_active(false);
+            check.set_can_target(false);
+            check.set_can_focus(false);
+            if let Some(line) = row.child().and_downcast::<gtk::Box>() {
+                line.prepend(&check);
+            }
+            let sel_state = Rc::clone(state);
+            let sel_path = path.clone();
+            let check_toggle = check.clone();
+            on_click(&row, move || {
+                let now = !check_toggle.is_active();
+                check_toggle.set_active(now);
+                let mut selected = sel_state.local_selected.borrow_mut();
+                if now {
+                    selected.insert(sel_path.clone());
+                } else {
+                    selected.remove(&sel_path);
+                }
+                drop(selected);
+                update_local_buttons(&sel_state);
+            });
+            if ssh_endpoint(state).is_some() {
+                let upload_path = path.clone();
+                attach_menu(
+                    &row,
+                    vec![(
+                        "上传到远程目录",
+                        Box::new({
+                            let state = Rc::clone(state);
+                            move || upload_path_now(&state, &upload_path)
+                        }),
+                    )],
+                );
+                attach_drag(&row, format!("local:{path}"));
+            }
         }
         state.local_list.append(&row);
     }
@@ -1389,18 +1512,132 @@ fn paste_into_remote(state: &Rc<AppState>) {
 
 fn update_selection_buttons(state: &Rc<AppState>) {
     let count = state.selected_remote.borrow().len();
-    let connected = ssh_endpoint(state).is_some();
     state.download_sel.set_label(&format!("下载 ({count})"));
     state.delete_sel.set_label(&format!("删除 ({count})"));
-    state.download_sel.set_visible(connected);
-    state.delete_sel.set_visible(connected);
+    state.copy_sel.set_label(&format!("复制 ({count})"));
+    state.cut_sel.set_label(&format!("剪切 ({count})"));
     state.download_sel.set_sensitive(count > 0);
     state.delete_sel.set_sensitive(count > 0);
+    state.copy_sel.set_sensitive(count > 0);
+    state.cut_sel.set_sensitive(count > 0);
     let clip = state.clipboard.borrow();
     let clip_count = clip.as_ref().map(|(paths, _)| paths.len()).unwrap_or(0);
-    state.paste_sel.set_visible(connected);
     state.paste_sel.set_label(&format!("粘贴 ({clip_count})"));
     state.paste_sel.set_sensitive(clip_count > 0);
+    apply_action_visibility(state);
+}
+
+fn update_local_buttons(state: &Rc<AppState>) {
+    let count = state.local_selected.borrow().len();
+    let ssh = ssh_endpoint(state).is_some();
+    state.local_upload_sel.set_label(&format!("上传 ({count})"));
+    state.local_delete_sel.set_label(&format!("删除 ({count})"));
+    state.local_copy_sel.set_label(&format!("复制 ({count})"));
+    state.local_cut_sel.set_label(&format!("剪切 ({count})"));
+    state.local_upload_sel.set_sensitive(count > 0 && ssh);
+    state.local_delete_sel.set_sensitive(count > 0);
+    state.local_copy_sel.set_sensitive(count > 0);
+    state.local_cut_sel.set_sensitive(count > 0);
+    let clip = state.local_clipboard.borrow();
+    let clip_count = clip.as_ref().map(|(paths, _)| paths.len()).unwrap_or(0);
+    state.local_paste_sel.set_label(&format!("粘贴 ({clip_count})"));
+    state.local_paste_sel.set_sensitive(clip_count > 0);
+    apply_action_visibility(state);
+}
+
+fn apply_action_visibility(state: &Rc<AppState>) {
+    let config = state.config.borrow();
+    let ssh = ssh_endpoint(state).is_some();
+    state.download_sel.set_visible(ssh && config.show_download);
+    state.delete_sel.set_visible(ssh && config.show_delete);
+    state.copy_sel.set_visible(ssh && config.show_copy);
+    state.cut_sel.set_visible(ssh && config.show_cut);
+    state.paste_sel.set_visible(ssh && config.show_paste);
+    state.local_upload_sel.set_visible(ssh && config.show_upload);
+    state.local_delete_sel.set_visible(config.show_delete);
+    state.local_copy_sel.set_visible(config.show_copy);
+    state.local_cut_sel.set_visible(config.show_cut);
+    state.local_paste_sel.set_visible(config.show_paste);
+}
+
+fn copy_remote_selection(state: &Rc<AppState>, cut: bool) {
+    let paths: Vec<String> = state.selected_remote.borrow().iter().cloned().collect();
+    if paths.is_empty() {
+        return;
+    }
+    set_clipboard(state, paths, cut);
+}
+
+fn upload_selected(state: &Rc<AppState>) {
+    let Some(_) = ssh_endpoint(state) else {
+        return;
+    };
+    let remote = state.remote_cwd.borrow().clone();
+    let paths: Vec<String> = state.local_selected.borrow().iter().cloned().collect();
+    for path in paths {
+        upload_file(state, &path, &remote);
+    }
+}
+
+fn copy_local_selection(state: &Rc<AppState>, cut: bool) {
+    let paths: Vec<String> = state.local_selected.borrow().iter().cloned().collect();
+    if paths.is_empty() {
+        return;
+    }
+    *state.local_clipboard.borrow_mut() = Some((paths, cut));
+    update_local_buttons(state);
+}
+
+fn paste_into_local(state: &Rc<AppState>) {
+    let Some((paths, cut)) = state.local_clipboard.borrow().clone() else {
+        return;
+    };
+    let cwd = state.local_cwd.borrow().clone();
+    let mut command = std::process::Command::new(if cut { "mv" } else { "cp" });
+    if !cut {
+        command.arg("-a");
+    }
+    command.arg("--").args(&paths).arg(&cwd);
+    if let Err(err) = command.status() {
+        alert(&state.window, "粘贴失败", &format!("{err}"));
+        return;
+    }
+    *state.local_clipboard.borrow_mut() = None;
+    show_local(state);
+    update_local_buttons(state);
+}
+
+fn delete_local_selected(state: &Rc<AppState>) {
+    let paths: Vec<String> = state.local_selected.borrow().iter().cloned().collect();
+    if paths.is_empty() {
+        return;
+    }
+    let body = format!("将删除 {} 个本地文件，此操作不可撤销。", paths.len());
+    let dialog = adw::AlertDialog::new(Some("删除本地文件"), Some(body.as_str()));
+    dialog.add_response("cancel", "取消");
+    dialog.add_response("delete", "删除");
+    dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+    dialog.set_close_response("cancel");
+    let state = Rc::clone(state);
+    let window = state.window.clone();
+    dialog.connect_response(None, move |_dialog: &adw::AlertDialog, response: &str| {
+        if response != "delete" {
+            return;
+        }
+        let mut failed = Vec::new();
+        for path in &paths {
+            if let Err(err) = std::fs::remove_file(path) {
+                failed.push(format!("{path}: {err}"));
+            }
+        }
+        state.local_selected.borrow_mut().clear();
+        show_local(&state);
+        update_local_buttons(&state);
+        if !failed.is_empty() {
+            alert(&state.window, "删除失败", &failed.join("\n"));
+        }
+    });
+    dialog.present(Some(&window));
 }
 
 fn download_selected(state: &Rc<AppState>) {
@@ -1944,6 +2181,30 @@ fn open_settings(state: &Rc<AppState>) {
     let add_group = gtk::Button::with_label("添加分组");
     let remove_group = gtk::Button::with_label("删除当前分组");
 
+    let upload_check = gtk::CheckButton::with_label("上传");
+    upload_check.set_active(working.borrow().show_upload);
+    let download_check = gtk::CheckButton::with_label("下载");
+    download_check.set_active(working.borrow().show_download);
+    let delete_check = gtk::CheckButton::with_label("删除");
+    delete_check.set_active(working.borrow().show_delete);
+    let copy_check = gtk::CheckButton::with_label("复制");
+    copy_check.set_active(working.borrow().show_copy);
+    let cut_check = gtk::CheckButton::with_label("剪切");
+    cut_check.set_active(working.borrow().show_cut);
+    let paste_check = gtk::CheckButton::with_label("粘贴");
+    paste_check.set_active(working.borrow().show_paste);
+    let ops_title = gtk::Label::new(Some("文件操作按钮"));
+    ops_title.set_xalign(0.0);
+    ops_title.add_css_class("heading");
+    let ops_line1 = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    ops_line1.append(&upload_check);
+    ops_line1.append(&download_check);
+    ops_line1.append(&delete_check);
+    let ops_line2 = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+    ops_line2.append(&copy_check);
+    ops_line2.append(&cut_check);
+    ops_line2.append(&paste_check);
+
     let scale_spin = gtk::SpinButton::with_range(50.0, 150.0, 1.0);
     scale_spin.set_value(working.borrow().scale_percent);
     scale_spin.set_numeric(true);
@@ -1985,6 +2246,10 @@ fn open_settings(state: &Rc<AppState>) {
     new_group_line.append(&add_group_entry);
     new_group_line.append(&add_group);
     content.append(&new_group_line);
+    content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    content.append(&ops_title);
+    content.append(&ops_line1);
+    content.append(&ops_line2);
     content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     content.append(&ui_title);
     content.append(&font_line);
@@ -2094,6 +2359,12 @@ fn open_settings(state: &Rc<AppState>) {
         let servers_list = servers_list.clone();
         let dialog = dialog.clone();
         let scale_spin = scale_spin.clone();
+        let upload_check = upload_check.clone();
+        let download_check = download_check.clone();
+        let delete_check = delete_check.clone();
+        let copy_check = copy_check.clone();
+        let cut_check = cut_check.clone();
+        let paste_check = paste_check.clone();
         move |_| {
             commit_commands();
             let servers: Vec<Server> = collect_servers(&servers_list)
@@ -2104,9 +2375,17 @@ fn open_settings(state: &Rc<AppState>) {
                 .collect();
             working.borrow_mut().servers = servers;
             working.borrow_mut().scale_percent = scale_spin.value();
+            working.borrow_mut().show_upload = upload_check.is_active();
+            working.borrow_mut().show_download = download_check.is_active();
+            working.borrow_mut().show_delete = delete_check.is_active();
+            working.borrow_mut().show_copy = copy_check.is_active();
+            working.borrow_mut().show_cut = cut_check.is_active();
+            working.borrow_mut().show_paste = paste_check.is_active();
             config::save(&working.borrow().clone());
             *state.config.borrow_mut() = working.borrow().clone();
             apply_styles(&state);
+            update_selection_buttons(&state);
+            update_local_buttons(&state);
             fill_servers(&state);
             fill_groups(&state);
             show_group(&state);

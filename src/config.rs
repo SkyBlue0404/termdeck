@@ -46,6 +46,10 @@ fn default_scale() -> f64 {
     100.0
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -62,6 +66,18 @@ pub struct Config {
     /// Scales the file lists, preset buttons and their padding, in percent.
     #[serde(default = "default_scale")]
     pub scale_percent: f64,
+    #[serde(default = "default_true")]
+    pub show_upload: bool,
+    #[serde(default = "default_true")]
+    pub show_download: bool,
+    #[serde(default = "default_true")]
+    pub show_delete: bool,
+    #[serde(default = "default_true")]
+    pub show_copy: bool,
+    #[serde(default = "default_true")]
+    pub show_cut: bool,
+    #[serde(default = "default_true")]
+    pub show_paste: bool,
 }
 
 impl Default for Config {
@@ -110,6 +126,12 @@ impl Default for Config {
             file_font_px: default_font(),
             preset_font_px: default_font(),
             scale_percent: default_scale(),
+            show_upload: true,
+            show_download: true,
+            show_delete: true,
+            show_copy: true,
+            show_cut: true,
+            show_paste: true,
         }
     }
 }
