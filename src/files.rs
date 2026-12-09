@@ -293,9 +293,30 @@ pub(crate) fn refresh_remote(state: &Rc<AppState>) -> bool {
     let cwd = state.remote_cwd.borrow().clone();
     state.remote_path.set_text(&format!("远程 · {cwd}"));
     let command = format!("cd -- {} && pwd && ls -1p", shell_quote(&cwd));
-    let output = std::process::Command::new("ssh")
-        .args(["-S", &control, "-T", &dest, "--", &command])
-        .output();
+    // Run the listing off the main loop and bound the wait, so a dead link
+    // cannot freeze the window.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ssh_args = vec![
+        "-S".to_string(),
+        control.clone(),
+        "-T".to_string(),
+        dest.clone(),
+        "--".to_string(),
+        command,
+    ];
+    std::thread::spawn(move || {
+        let result = std::process::Command::new("ssh").args(&ssh_args).output();
+        let _ = tx.send(result);
+    });
+    let output = match rx.recv_timeout(Duration::from_secs(8)) {
+        Ok(result) => result,
+        Err(_) => {
+            let row = row_with_icon("远程目录读取超时（8 秒）", false);
+            state.remote_list.append(&row);
+            update_selection_buttons(state);
+            return false;
+        }
+    };
 
     let output = match output {
         Ok(output) if output.status.success() => output,
