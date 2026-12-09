@@ -1363,11 +1363,15 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
     load_group(0);
     dialog.present(Some(&state.window));
     let adjust = scroller.vadjustment();
+    let focus_target = servers_list.clone();
     let ticks = std::rc::Rc::new(Cell::new(0));
     glib::timeout_add_local(Duration::from_millis(150), move || {
+        if ticks.get() == 2 {
+            focus_target.grab_focus();
+        }
         adjust.set_value(0.0);
         ticks.set(ticks.get() + 1);
-        if ticks.get() >= 8 {
+        if ticks.get() >= 10 {
             glib::ControlFlow::Break
         } else {
             glib::ControlFlow::Continue
