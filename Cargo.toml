@@ -1,8 +1,11 @@
 [package]
 name = "termdeck"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "A terminal-first remote workspace: shell, quick commands and file transfer in one window"
+license = "Apache-2.0"
+repository = "https://github.com/SkyBlue0404/termdeck"
+readme = "README.md"
 
 [dependencies]
 gtk = { version = "0.10", package = "gtk4", features = ["v4_12"] }
