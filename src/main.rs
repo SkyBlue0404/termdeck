@@ -2401,52 +2401,68 @@ fn toggle_select_all_local(state: &Rc<AppState>) {
 
 fn update_selection_buttons(state: &Rc<AppState>) {
     let count = state.selected_remote.borrow().len();
-    state.download_sel.set_label(&format!("下载 ({count})"));
-    state.delete_sel.set_label(&format!("删除 ({count})"));
-    state.copy_sel.set_label(&format!("复制 ({count})"));
-    state.cut_sel.set_label(&format!("剪切 ({count})"));
+    state.download_sel.set_label("下载");
+    state.delete_sel.set_label("删除");
+    state.copy_sel.set_label("复制");
+    state.cut_sel.set_label("剪切");
     state.download_sel.set_sensitive(count > 0);
     state.delete_sel.set_sensitive(count > 0);
     state.copy_sel.set_sensitive(count > 0);
     state.cut_sel.set_sensitive(count > 0);
-    let clip = state.clipboard.borrow();
-    let clip_count = clip.as_ref().map(|(paths, _)| paths.len()).unwrap_or(0);
-    state.paste_sel.set_label(&format!("粘贴 ({clip_count})"));
+    let clip_count = state
+        .clipboard
+        .borrow()
+        .as_ref()
+        .map(|(paths, _)| paths.len())
+        .unwrap_or(0);
+    state.paste_sel.set_label("粘贴");
     state.paste_sel.set_sensitive(clip_count > 0);
-    state.select_all_remote.set_label(if all_remote_selected(state) {
-        "全不选"
-    } else {
-        "全选"
-    });
-    state
-        .select_all_remote
-        .set_sensitive(!state.row_paths.borrow().is_empty());
+    let total = state.row_paths.borrow().len();
+    state.select_all_remote.set_label(&format!(
+        "{} {}/{}",
+        if all_remote_selected(state) {
+            "全不选"
+        } else {
+            "全选"
+        },
+        count,
+        total
+    ));
+    state.select_all_remote.set_sensitive(total > 0);
     apply_action_visibility(state);
 }
 
 fn update_local_buttons(state: &Rc<AppState>) {
     let count = state.local_selected.borrow().len();
     let ssh = ssh_endpoint(state).is_some();
-    state.local_upload_sel.set_label(&format!("上传 ({count})"));
-    state.local_delete_sel.set_label(&format!("删除 ({count})"));
-    state.local_copy_sel.set_label(&format!("复制 ({count})"));
-    state.local_cut_sel.set_label(&format!("剪切 ({count})"));
+    state.local_upload_sel.set_label("上传");
+    state.local_delete_sel.set_label("删除");
+    state.local_copy_sel.set_label("复制");
+    state.local_cut_sel.set_label("剪切");
     state.local_upload_sel.set_sensitive(count > 0 && ssh);
     state.local_delete_sel.set_sensitive(count > 0);
     state.local_copy_sel.set_sensitive(count > 0);
     state.local_cut_sel.set_sensitive(count > 0);
-    let clip = state.local_clipboard.borrow();
-    let clip_count = clip.as_ref().map(|(paths, _)| paths.len()).unwrap_or(0);
-    state.local_paste_sel.set_label(&format!("粘贴 ({clip_count})"));
+    let clip_count = state
+        .local_clipboard
+        .borrow()
+        .as_ref()
+        .map(|(paths, _)| paths.len())
+        .unwrap_or(0);
+    state.local_paste_sel.set_label("粘贴");
     state.local_paste_sel.set_sensitive(clip_count > 0);
-    state.select_all_local.set_label(if all_local_selected(state) {
-        "全不选"
-    } else {
-        "全选"
-    });
-    state
-        .select_all_local
-        .set_sensitive(!state.local_row_paths.borrow().is_empty());
+    let total = state.local_row_paths.borrow().len();
+    state.select_all_local.set_label(&format!(
+        "{} {}/{}",
+        if all_local_selected(state) {
+            "全不选"
+        } else {
+            "全选"
+        },
+        count,
+        total
+    ));
+    state.select_all_local.set_sensitive(total > 0);
     apply_action_visibility(state);
 }
 
