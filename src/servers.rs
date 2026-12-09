@@ -636,7 +636,11 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         let refresh_servers_list = Rc::clone(&refresh_servers_list);
         let current_server = Rc::clone(&current_server);
         let servers_list = servers_list.clone();
+        let server_loading = Rc::clone(&server_loading);
         move |_| {
+            if server_loading.get() {
+                return;
+            }
             commit_server();
             let index = current_server.get();
             if index >= 0 {
@@ -840,7 +844,11 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         let refresh_list = Rc::clone(&refresh_list);
         let current_preset = Rc::clone(&current_preset);
         let commands_list = commands_list.clone();
+        let loading = Rc::clone(&loading);
         move |_| {
+            if loading.get() {
+                return;
+            }
             commit_editor();
             let index = current_preset.get();
             if index >= 0 {
@@ -937,7 +945,6 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
     let command_split = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     command_split.set_height_request(220);
     command_split.append(&commands_scroller);
-    command_split.append(&name_entry);
     let editor_column = gtk::Box::new(gtk::Orientation::Vertical, 6);
     editor_column.set_hexpand(true);
     editor_column.append(&name_entry);
