@@ -8,7 +8,7 @@ mod config;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -192,6 +192,7 @@ struct AppState {
     local_clipboard: RefCell<Option<(Vec<String>, bool)>>,
     clipboard: RefCell<Option<(Vec<String>, bool)>>,
     row_paths: RefCell<HashMap<usize, String>>,
+    panes: RefCell<HashMap<usize, Weak<TerminalPane>>>,
     dock_paned: gtk::Paned,
 }
 
@@ -217,6 +218,7 @@ impl TerminalPane {
             .hexpand(true)
             .vexpand(true)
             .build();
+        let title_text = Rc::new(RefCell::new(spec.title.clone()));
         let pane_title = gtk::Label::new(Some(&spec.title));
         pane_title.add_css_class("pane-title");
         pane_title.set_xalign(0.0);
@@ -240,6 +242,62 @@ impl TerminalPane {
             pid: Rc::new(Cell::new(None)),
             manual: RefCell::new(None),
         });
+        state
+            .panes
+            .borrow_mut()
+            .insert(pane.root.as_ptr() as usize, Rc::downgrade(&pane));
+
+        // Double click on the title renames the pane.
+        let rename = gtk::GestureClick::new();
+        rename.set_button(1);
+        rename.connect_released({
+            let state = Rc::clone(state);
+            let title_text = title_text.clone();
+            let label = pane_title.clone();
+            move |gesture, n_press, _, _| {
+                if gesture.current_button() != 1 || n_press < 2 {
+                    return;
+                }
+                rename_pane(&state, &title_text, &label);
+            }
+        });
+        pane_title.add_controller(rename);
+
+        // Dragging the header onto a sibling swaps the two panes.
+        let payload = format!("pane:{}", pane.root.as_ptr() as usize);
+        let source = gtk::DragSource::new();
+        source.set_actions(gdk::DragAction::COPY);
+        source.connect_prepare(move |_, _, _| {
+            Some(gdk::ContentProvider::for_value(&payload.to_value()))
+        });
+        header.add_controller(source);
+
+        let target = gtk::DropTarget::new(glib::types::Type::STRING, gdk::DragAction::COPY);
+        let window_state = Rc::clone(state);
+        let this_pane = Rc::downgrade(&pane);
+        target.connect_drop(move |_, value, _, _| {
+            let Ok(text) = value.get::<String>() else {
+                return false;
+            };
+            let Some(pointer) = text.strip_prefix("pane:") else {
+                return false;
+            };
+            let Ok(pointer) = pointer.parse::<usize>() else {
+                return false;
+            };
+            let source = window_state
+                .panes
+                .borrow()
+                .get(&pointer)
+                .and_then(Weak::upgrade);
+            let Some(source) = source else { return false };
+            let Some(target) = this_pane.upgrade() else {
+                return false;
+            };
+            swap_panes(&source, &target);
+            true
+        });
+        header.add_controller(target);
 
         close.connect_clicked({
             let root: gtk::Widget = pane.root.clone().upcast();
@@ -585,6 +643,7 @@ fn build_ui(app: &adw::Application) {
         local_clipboard: RefCell::new(None),
         clipboard: RefCell::new(None),
         row_paths: RefCell::new(HashMap::new()),
+        panes: RefCell::new(HashMap::new()),
         dock_paned: terminal_area.clone(),
     });
     apply_styles(&state);
@@ -933,6 +992,70 @@ fn ensure_master(dest: &str, port: &str, control: &str) {
         command.arg("-l").arg(user);
     }
     let _ = command.arg(host).arg("true").output();
+}
+
+fn rename_pane(
+    state: &Rc<AppState>,
+    title: &Rc<RefCell<String>>,
+    label: &gtk::Label,
+) {
+    let entry = gtk::Entry::new();
+    entry.set_text(&title.borrow());
+    let box_ = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    box_.set_margin_top(12);
+    box_.set_margin_bottom(12);
+    box_.set_margin_start(12);
+    box_.set_margin_end(12);
+    box_.append(&entry);
+    let save = gtk::Button::with_label("保存");
+    save.add_css_class("suggested-action");
+    save.set_halign(gtk::Align::End);
+    box_.append(&save);
+    let dialog = adw::Dialog::builder().title("重命名分屏").child(&box_).build();
+
+    let apply = {
+        let title = title.clone();
+        let label = label.clone();
+        let dialog = dialog.clone();
+        let entry = entry.clone();
+        move || {
+            let name = entry.text().to_string();
+            if !name.trim().is_empty() {
+                *title.borrow_mut() = name.clone();
+                label.set_text(&name);
+            }
+            dialog.close();
+        }
+    };
+    save.connect_clicked({
+        let apply = apply.clone();
+        move |_| apply()
+    });
+    entry.connect_activate(move |_| apply());
+    dialog.present(Some(&state.window));
+}
+
+fn swap_panes(a: &Rc<TerminalPane>, b: &Rc<TerminalPane>) {
+    let (Some(parent_a), Some(parent_b)) = (a.root.parent(), b.root.parent()) else {
+        return;
+    };
+    if parent_a != parent_b {
+        return;
+    }
+    let Some(paned) = parent_a.downcast_ref::<gtk::Paned>() else {
+        return;
+    };
+    let a_widget: gtk::Widget = a.root.clone().upcast();
+    let a_start = paned.start_child().as_ref() == Some(&a_widget);
+    paned.set_start_child(None::<&gtk::Widget>);
+    paned.set_end_child(None::<&gtk::Widget>);
+    if a_start {
+        paned.set_start_child(Some(&b.root));
+        paned.set_end_child(Some(&a.root));
+    } else {
+        paned.set_start_child(Some(&a.root));
+        paned.set_end_child(Some(&b.root));
+    }
 }
 
 fn schedule_refresh(state: &Rc<AppState>) {
@@ -1898,8 +2021,19 @@ fn fill_servers(state: &Rc<AppState>) {
         state.servers_row.remove(&child);
     }
     let config = state.config.borrow();
+    let local = gtk::Button::with_label("本地");
+    local.add_css_class("pill");
+    local.add_css_class("server-chip");
+    local.set_tooltip_text(Some("本地终端"));
+    let local_state = Rc::clone(state);
+    local.connect_clicked(move |_| {
+        open_tab(&local_state, SessionSpec::local());
+    });
+    attach_server_menu(&local, Rc::clone(state), SessionSpec::local());
+    state.servers_row.append(&local);
+
     if config.servers.is_empty() {
-        let label = gtk::Label::new(Some("还没有服务器，点右上角设置添加"));
+        let label = gtk::Label::new(Some("点右上角设置添加服务器"));
         label.add_css_class("dim-label");
         state.servers_row.append(&label);
         return;
@@ -1911,6 +2045,7 @@ fn fill_servers(state: &Rc<AppState>) {
         button.add_css_class("server-chip");
         let btn_state = Rc::clone(state);
         let server = server.clone();
+        let menu_spec = spec_from_server(&server);
         button.connect_clicked(move |_| {
             let spec = spec_from_server(&server);
             match &spec.kind {
@@ -1918,6 +2053,7 @@ fn fill_servers(state: &Rc<AppState>) {
                 _ => open_tab(&btn_state, spec),
             }
         });
+        attach_server_menu(&button, Rc::clone(state), menu_spec);
         state.servers_row.append(&button);
     }
 }
@@ -1933,6 +2069,47 @@ fn fill_groups(state: &Rc<AppState>) {
 fn selected_group(state: &Rc<AppState>) -> Option<Group> {
     let config = state.config.borrow();
     config.groups.get(state.group_dd.selected() as usize).cloned()
+}
+
+fn attach_server_menu(button: &gtk::Button, state: Rc<AppState>, spec: SessionSpec) {
+    let gesture = gtk::GestureClick::new();
+    gesture.set_button(3);
+    gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let chip = button.clone();
+    gesture.connect_pressed(move |_, _, x, y| {
+        let popover = gtk::Popover::new();
+        let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
+
+        let new_tab_state = Rc::clone(&state);
+        let new_tab_spec = spec.clone();
+        let new_tab = gtk::Button::with_label("新标签页打开");
+        new_tab.add_css_class("flat");
+        let p = popover.clone();
+        new_tab.connect_clicked(move |_| {
+            p.popdown();
+            open_tab(&new_tab_state, new_tab_spec.clone());
+        });
+        box_.append(&new_tab);
+
+        let split_state = Rc::clone(&state);
+        let split_spec = spec.clone();
+        let split = gtk::Button::with_label("在分屏中打开");
+        split.add_css_class("flat");
+        let p = popover.clone();
+        split.connect_clicked(move |_| {
+            p.popdown();
+            split_with_spec(&split_state, split_spec.clone(), gtk::Orientation::Horizontal);
+        });
+        box_.append(&split);
+
+        popover.set_child(Some(&box_));
+        popover.set_parent(&chip);
+        let rect = gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+        popover.set_pointing_to(Some(&rect));
+        popover.popup();
+        popover.connect_closed(|popover| popover.unparent());
+    });
+    button.add_controller(gesture);
 }
 
 fn show_group(state: &Rc<AppState>) {
@@ -2010,10 +2187,21 @@ fn close_pane(root: &gtk::Widget) {
 }
 
 fn split_active(state: &Rc<AppState>, orientation: gtk::Orientation) {
+    let spec = state
+        .active
+        .borrow()
+        .as_ref()
+        .map(|pane| pane.spec.clone());
+    if let Some(spec) = spec {
+        split_with_spec(state, spec, orientation);
+    }
+}
+
+fn split_with_spec(state: &Rc<AppState>, spec: SessionSpec, orientation: gtk::Orientation) {
     let Some(pane) = state.active.borrow().clone() else {
         return;
     };
-    let new_pane = TerminalPane::new(pane.spec.clone(), state);
+    let new_pane = TerminalPane::new(spec, state);
     let paned = gtk::Paned::builder()
         .orientation(orientation)
         .resize_start_child(true)
