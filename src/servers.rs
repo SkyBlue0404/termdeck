@@ -175,6 +175,7 @@ pub(crate) fn row_parts(row: &gtk::ListBoxRow) -> Vec<gtk::Entry> {
     entries
 }
 
+#[allow(dead_code)]
 pub(crate) fn empty_server() -> Server {
     Server {
         name: String::new(),
@@ -187,6 +188,7 @@ pub(crate) fn empty_server() -> Server {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn add_server_row(list: &gtk::ListBox, server: &Server) {
     let row = gtk::ListBoxRow::new();
     let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -266,6 +268,7 @@ pub(crate) fn add_server_row(list: &gtk::ListBox, server: &Server) {
     list.append(&row);
 }
 
+#[allow(dead_code)]
 pub(crate) fn collect_server_entries(
     widget: &gtk::Widget,
     entries: &mut Vec<gtk::Entry>,
@@ -286,6 +289,7 @@ pub(crate) fn collect_server_entries(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn collect_servers(list: &gtk::ListBox) -> Vec<Server> {
     let mut out = Vec::new();
     let mut index = 0;
@@ -318,6 +322,7 @@ pub(crate) fn collect_servers(list: &gtk::ListBox) -> Vec<Server> {
     out
 }
 
+#[allow(dead_code)]
 pub(crate) fn add_command_row(list: &gtk::ListBox, label: &str, command: &str) {
     let row = gtk::ListBoxRow::new();
     let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -380,6 +385,7 @@ pub(crate) fn collect_rows(list: &gtk::ListBox) -> Vec<(String, String)> {
     out
 }
 
+#[allow(dead_code)]
 fn first_entry(widget: &gtk::Widget) -> Option<gtk::Entry> {
     if let Ok(entry) = widget.clone().downcast::<gtk::Entry>() {
         return Some(entry);
@@ -394,6 +400,7 @@ fn first_entry(widget: &gtk::Widget) -> Option<gtk::Entry> {
     None
 }
 
+#[allow(dead_code)]
 fn first_text_view(widget: &gtk::Widget) -> Option<gtk::TextView> {
     if let Ok(view) = widget.clone().downcast::<gtk::TextView>() {
         return Some(view);
@@ -408,6 +415,7 @@ fn first_text_view(widget: &gtk::Widget) -> Option<gtk::TextView> {
     None
 }
 
+#[allow(dead_code)]
 pub(crate) fn collect_commands(list: &gtk::ListBox) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut index = 0;
@@ -435,46 +443,345 @@ pub(crate) fn collect_commands(list: &gtk::ListBox) -> Vec<(String, String)> {
 pub(crate) fn open_settings(state: &Rc<AppState>) {
     let working = Rc::new(RefCell::new(state.config.borrow().clone()));
 
+    // ---- Servers: list on the left, one editor on the right ----
+    let servers_data: Rc<RefCell<Vec<Server>>> =
+        Rc::new(RefCell::new(working.borrow().servers.clone()));
+    let current_server = Rc::new(Cell::new(-1i32));
+    let server_loading = Rc::new(Cell::new(false));
+
     let servers_list = gtk::ListBox::new();
-    servers_list.add_css_class("boxed-list");
-    for server in &working.borrow().servers {
-        add_server_row(&servers_list, server);
-    }
+    servers_list.add_css_class("navigation-sidebar");
+    servers_list.set_activate_on_single_click(true);
+    let servers_scroller = gtk::ScrolledWindow::builder()
+        .child(&servers_list)
+        .width_request(180)
+        .height_request(150)
+        .build();
 
-    let commands_list = gtk::ListBox::new();
-    commands_list.add_css_class("boxed-list");
-    let current_group = Rc::new(Cell::new(0usize));
-    let group_dd = gtk::DropDown::from_strings(&["通用"]);
+    let s_name = gtk::Entry::new();
+    s_name.set_placeholder_text(Some("服务器名称"));
+    let s_kind = gtk::DropDown::from_strings(&["SSH", "Telnet", "串口", "RDP", "VNC"]);
+    let s_host = gtk::Entry::new();
+    s_host.set_placeholder_text(Some("IP / 主机 / 串口设备"));
+    s_host.set_hexpand(true);
+    let s_port = gtk::Entry::new();
+    s_port.set_placeholder_text(Some("端口"));
+    s_port.set_width_chars(8);
+    let s_user = gtk::Entry::new();
+    s_user.set_placeholder_text(Some("用户名"));
+    s_user.set_width_chars(10);
+    let s_pass = gtk::Entry::new();
+    s_pass.set_placeholder_text(Some("密码"));
+    s_pass.set_visibility(false);
+    s_pass.set_width_chars(12);
 
-    let commit_commands = {
-        let working = Rc::clone(&working);
-        let commands_list = commands_list.clone();
-        let current_group = Rc::clone(&current_group);
+    let server_top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    server_top.append(&s_name);
+    server_top.append(&s_kind);
+    let server_fields = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    server_fields.append(&s_host);
+    server_fields.append(&s_port);
+    server_fields.append(&s_user);
+    server_fields.append(&s_pass);
+    let server_editor = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    server_editor.set_hexpand(true);
+    server_editor.append(&server_top);
+    server_editor.append(&server_fields);
+
+    let kind_label = |index: u32| match index {
+        1 => "telnet",
+        2 => "serial",
+        3 => "rdp",
+        4 => "vnc",
+        _ => "ssh",
+    };
+    let kind_index = |kind: &str| match kind {
+        "telnet" => 1,
+        "serial" => 2,
+        "rdp" => 3,
+        "vnc" => 4,
+        _ => 0,
+    };
+
+    let commit_server = {
+        let servers_data = Rc::clone(&servers_data);
+        let current_server = Rc::clone(&current_server);
+        let server_loading = Rc::clone(&server_loading);
+        let s_name = s_name.clone();
+        let s_kind = s_kind.clone();
+        let s_host = s_host.clone();
+        let s_port = s_port.clone();
+        let s_user = s_user.clone();
+        let s_pass = s_pass.clone();
         Rc::new(move || {
-            let index = current_group.get();
-            let rows = collect_commands(&commands_list);
-            if let Some(group) = working.borrow_mut().groups.get_mut(index) {
-                group.commands = rows
-                    .into_iter()
-                    .map(|(label, command)| Preset { label, command })
-                    .collect();
+            if server_loading.get() {
+                return;
+            }
+            let index = current_server.get();
+            if index < 0 {
+                return;
+            }
+            if let Some(server) = servers_data.borrow_mut().get_mut(index as usize) {
+                server.name = s_name.text().to_string();
+                server.kind = kind_label(s_kind.selected()).to_string();
+                server.host = s_host.text().to_string();
+                server.port = s_port.text().to_string();
+                server.user = s_user.text().to_string();
+                server.password = s_pass.text().to_string();
+                server.target = String::new();
             }
         })
     };
 
-    let fill_commands = {
-        let working = Rc::clone(&working);
-        let commands_list = commands_list.clone();
-        move |index: usize| {
-            while let Some(row) = commands_list.row_at_index(0) {
-                commands_list.remove(&row);
+    let refresh_servers_list = {
+        let servers_data = Rc::clone(&servers_data);
+        let servers_list = servers_list.clone();
+        Rc::new(move || {
+            while let Some(row) = servers_list.row_at_index(0) {
+                servers_list.remove(&row);
             }
-            if let Some(group) = working.borrow().groups.get(index) {
-                for preset in &group.commands {
-                    add_command_row(&commands_list, &preset.label, &preset.command);
+            for server in servers_data.borrow().iter() {
+                let row = gtk::ListBoxRow::new();
+                let text = if server.name.trim().is_empty() {
+                    "(未命名)"
+                } else {
+                    server.name.as_str()
+                };
+                let label = gtk::Label::new(Some(text));
+                label.set_xalign(0.0);
+                label.set_margin_start(8);
+                label.set_margin_end(8);
+                label.set_margin_top(4);
+                label.set_margin_bottom(4);
+                row.set_child(Some(&label));
+                servers_list.append(&row);
+            }
+        })
+    };
+
+    // Selecting a server loads its fields into the one editor.
+    servers_list.connect_row_selected({
+        let commit_server = Rc::clone(&commit_server);
+        let servers_data = Rc::clone(&servers_data);
+        let current_server = Rc::clone(&current_server);
+        let server_loading = Rc::clone(&server_loading);
+        let s_name = s_name.clone();
+        let s_kind = s_kind.clone();
+        let s_host = s_host.clone();
+        let s_port = s_port.clone();
+        let s_user = s_user.clone();
+        let s_pass = s_pass.clone();
+        move |_, row| {
+            commit_server();
+            let Some(row) = row else {
+                current_server.set(-1);
+                return;
+            };
+            let index = row.index();
+            let server = servers_data.borrow().get(index as usize).cloned();
+            server_loading.set(true);
+            current_server.set(index);
+            if let Some(server) = server {
+                s_name.set_text(&server.name);
+                s_kind.set_selected(kind_index(&server.kind));
+                s_host.set_text(&server.host);
+                s_port.set_text(&server.port);
+                s_user.set_text(&server.user);
+                s_pass.set_text(&server.password);
+                let placeholder = if server.kind == "serial" {
+                    "波特率"
+                } else {
+                    "端口"
+                };
+                s_port.set_placeholder_text(Some(placeholder));
+            } else {
+                s_name.set_text("");
+                s_host.set_text("");
+                s_port.set_text("");
+                s_user.set_text("");
+                s_pass.set_text("");
+            }
+            server_loading.set(false);
+        }
+    });
+
+    s_kind.connect_selected_notify({
+        let commit_server = Rc::clone(&commit_server);
+        let s_port = s_port.clone();
+        let server_loading = Rc::clone(&server_loading);
+        move |dd| {
+            let (placeholder, default) = match dd.selected() {
+                1 => ("端口", "23"),
+                2 => ("波特率", "115200"),
+                3 => ("端口", "3389"),
+                4 => ("端口", "5900"),
+                _ => ("端口", "22"),
+            };
+            s_port.set_placeholder_text(Some(placeholder));
+            if !server_loading.get() && s_port.text().is_empty() {
+                s_port.set_text(default);
+            }
+            commit_server();
+        }
+    });
+
+    for field in [&s_host, &s_port, &s_user, &s_pass] {
+        field.connect_changed({
+            let commit_server = Rc::clone(&commit_server);
+            move |_| commit_server()
+        });
+    }
+    s_name.connect_changed({
+        let commit_server = Rc::clone(&commit_server);
+        let refresh_servers_list = Rc::clone(&refresh_servers_list);
+        let current_server = Rc::clone(&current_server);
+        let servers_list = servers_list.clone();
+        move |_| {
+            commit_server();
+            let index = current_server.get();
+            if index >= 0 {
+                refresh_servers_list();
+                if let Some(row) = servers_list.row_at_index(index) {
+                    servers_list.select_row(Some(&row));
                 }
             }
         }
+    });
+
+    let add_server = gtk::Button::with_label("添加服务器");
+    let remove_server = gtk::Button::with_label("删除服务器");
+
+    // ---- Preset commands: list on the left, one editor on the right ----
+    let presets: Rc<RefCell<Vec<Preset>>> = Rc::new(RefCell::new(Vec::new()));
+    let current_preset = Rc::new(Cell::new(-1i32));
+    let loading = Rc::new(Cell::new(false));
+    let current_group = Rc::new(Cell::new(0usize));
+
+    let commands_list = gtk::ListBox::new();
+    commands_list.add_css_class("navigation-sidebar");
+    commands_list.set_activate_on_single_click(true);
+    let commands_scroller = gtk::ScrolledWindow::builder()
+        .child(&commands_list)
+        .width_request(180)
+        .height_request(220)
+        .build();
+
+    let name_entry = gtk::Entry::new();
+    name_entry.set_placeholder_text(Some("按钮名称"));
+    let command_buffer = gtk::TextBuffer::new(None);
+    let command_view = gtk::TextView::with_buffer(&command_buffer);
+    command_view.set_wrap_mode(gtk::WrapMode::WordChar);
+    command_view.set_top_margin(4);
+    command_view.set_bottom_margin(4);
+    command_view.set_left_margin(4);
+    command_view.set_right_margin(4);
+    let command_scroller = gtk::ScrolledWindow::builder()
+        .child(&command_view)
+        .vexpand(true)
+        .height_request(160)
+        .build();
+    let editor = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    editor.set_hexpand(true);
+    editor.append(&gtk::Label::new(Some("命令内容（可多行）")));
+    editor.append(&command_scroller);
+
+    let group_dd = gtk::DropDown::from_strings(&["通用"]);
+
+    let commit_editor = {
+        let presets = Rc::clone(&presets);
+        let current_preset = Rc::clone(&current_preset);
+        let loading = Rc::clone(&loading);
+        let name_entry = name_entry.clone();
+        let command_buffer = command_buffer.clone();
+        Rc::new(move || {
+            if loading.get() {
+                return;
+            }
+            let index = current_preset.get();
+            if index < 0 {
+                return;
+            }
+            if let Some(preset) = presets.borrow_mut().get_mut(index as usize) {
+                preset.label = name_entry.text().to_string();
+                preset.command = command_buffer
+                    .text(
+                        &command_buffer.start_iter(),
+                        &command_buffer.end_iter(),
+                        true,
+                    )
+                    .to_string();
+            }
+        })
+    };
+
+    let refresh_list = {
+        let presets = Rc::clone(&presets);
+        let commands_list = commands_list.clone();
+        Rc::new(move || {
+            while let Some(row) = commands_list.row_at_index(0) {
+                commands_list.remove(&row);
+            }
+            for preset in presets.borrow().iter() {
+                let row = gtk::ListBoxRow::new();
+                let text = if preset.label.trim().is_empty() {
+                    "(未命名)"
+                } else {
+                    preset.label.as_str()
+                };
+                let label = gtk::Label::new(Some(text));
+                label.set_xalign(0.0);
+                label.set_margin_start(8);
+                label.set_margin_end(8);
+                label.set_margin_top(4);
+                label.set_margin_bottom(4);
+                row.set_child(Some(&label));
+                commands_list.append(&row);
+            }
+        })
+    };
+
+    let load_group = {
+        let working = Rc::clone(&working);
+        let presets = Rc::clone(&presets);
+        let current_group = Rc::clone(&current_group);
+        let current_preset = Rc::clone(&current_preset);
+        let loading = Rc::clone(&loading);
+        let refresh_list = Rc::clone(&refresh_list);
+        let commands_list = commands_list.clone();
+        let name_entry = name_entry.clone();
+        let command_buffer = command_buffer.clone();
+        Rc::new(move |index: usize| {
+            current_group.set(index);
+            *presets.borrow_mut() = working
+                .borrow()
+                .groups
+                .get(index)
+                .map(|group| group.commands.clone())
+                .unwrap_or_default();
+            current_preset.set(-1);
+            loading.set(true);
+            name_entry.set_text("");
+            command_buffer.set_text("");
+            loading.set(false);
+            refresh_list();
+            let first = commands_list.row_at_index(0);
+            match first {
+                Some(row) => commands_list.select_row(Some(&row)),
+                None => commands_list.select_row(None::<&gtk::ListBoxRow>),
+            }
+        })
+    };
+
+    let write_group = {
+        let working = Rc::clone(&working);
+        let presets = Rc::clone(&presets);
+        let current_group = Rc::clone(&current_group);
+        Rc::new(move || {
+            let index = current_group.get();
+            if let Some(group) = working.borrow_mut().groups.get_mut(index) {
+                group.commands = presets.borrow().clone();
+            }
+        })
     };
 
     let refresh_group_dd = {
@@ -491,16 +798,73 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
             group_dd.set_model(Some(&gtk::StringList::new(&refs)));
         }
     };
-    refresh_group_dd();
-    fill_commands(0);
 
-    let add_server = gtk::Button::with_label("添加服务器");
+    refresh_group_dd();
+
+    // Selecting a command loads it into the single editor.
+    commands_list.connect_row_selected({
+        let commit_editor = Rc::clone(&commit_editor);
+        let presets = Rc::clone(&presets);
+        let current_preset = Rc::clone(&current_preset);
+        let loading = Rc::clone(&loading);
+        let name_entry = name_entry.clone();
+        let command_buffer = command_buffer.clone();
+        move |_, row| {
+            commit_editor();
+            match row {
+                Some(row) => {
+                    let index = row.index();
+                    let preset = presets.borrow().get(index as usize).cloned();
+                    loading.set(true);
+                    current_preset.set(index);
+                    if let Some(preset) = preset {
+                        name_entry.set_text(&preset.label);
+                        command_buffer.set_text(&preset.command);
+                    }
+                    loading.set(false);
+                }
+                None => {
+                    current_preset.set(-1);
+                    loading.set(true);
+                    name_entry.set_text("");
+                    command_buffer.set_text("");
+                    loading.set(false);
+                }
+            }
+        }
+    });
+
+    // Edits are written back as they happen.
+    name_entry.connect_changed({
+        let commit_editor = Rc::clone(&commit_editor);
+        let refresh_list = Rc::clone(&refresh_list);
+        let current_preset = Rc::clone(&current_preset);
+        let commands_list = commands_list.clone();
+        move |_| {
+            commit_editor();
+            let index = current_preset.get();
+            if index >= 0 {
+                refresh_list();
+                if let Some(row) = commands_list.row_at_index(index) {
+                    loading.set(false);
+                    commands_list.select_row(Some(&row));
+                }
+            }
+        }
+    });
+    command_buffer.connect_changed({
+        let commit_editor = Rc::clone(&commit_editor);
+        move |_| commit_editor()
+    });
+
     let add_command = gtk::Button::with_label("添加命令");
+    let remove_command = gtk::Button::with_label("删除命令");
     let add_group_entry = gtk::Entry::new();
     add_group_entry.set_placeholder_text(Some("新分组名称"));
     let add_group = gtk::Button::with_label("添加分组");
     let remove_group = gtk::Button::with_label("删除当前分组");
 
+    // ---- Appearance and scale ----
     let upload_check = gtk::CheckButton::with_label("上传");
     upload_check.set_active(working.borrow().show_upload);
     let download_check = gtk::CheckButton::with_label("下载");
@@ -535,6 +899,7 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
     font_line.append(&gtk::Label::new(Some("UI 缩放 (%)")));
     font_line.append(&scale_spin);
 
+    // ---- Layout ----
     let servers_title = gtk::Label::new(Some("服务器"));
     servers_title.set_xalign(0.0);
     servers_title.add_css_class("heading");
@@ -553,16 +918,38 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
     password_note.add_css_class("dim-label");
     password_note.set_xalign(0.0);
     content.append(&password_note);
-    content.append(&servers_list);
-    content.append(&add_server);
+    let server_split = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    server_split.set_height_request(150);
+    server_split.append(&servers_scroller);
+    server_split.append(&server_editor);
+    content.append(&server_split);
+    let server_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    server_buttons.append(&add_server);
+    server_buttons.append(&remove_server);
+    content.append(&server_buttons);
     content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     content.append(&commands_title);
     let group_line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     group_line.append(&group_dd);
     group_line.append(&remove_group);
     content.append(&group_line);
-    content.append(&commands_list);
-    content.append(&add_command);
+
+    let command_split = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    command_split.set_height_request(220);
+    command_split.append(&commands_scroller);
+    command_split.append(&name_entry);
+    let editor_column = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    editor_column.set_hexpand(true);
+    editor_column.append(&name_entry);
+    editor_column.append(&editor);
+    command_split.append(&editor_column);
+    content.append(&command_split);
+
+    let command_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    command_buttons.append(&add_command);
+    command_buttons.append(&remove_command);
+    content.append(&command_buttons);
+
     let new_group_line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     new_group_line.append(&add_group_entry);
     new_group_line.append(&add_group);
@@ -592,9 +979,10 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         .title("设置")
         .child(&scroller)
         .build();
-    dialog.set_content_width(820);
-    dialog.set_content_height(680);
+    dialog.set_content_width(860);
+    dialog.set_content_height(720);
 
+    // ---- Wiring ----
     let original_scale = working.borrow().scale_percent;
     scale_spin.connect_value_changed({
         let state = Rc::clone(state);
@@ -604,15 +992,6 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         let state = Rc::clone(state);
         move |_| apply_css(&state, original_scale)
     });
-
-    add_server.connect_clicked({
-        let servers_list = servers_list.clone();
-        move |_| add_server_row(&servers_list, &empty_server())
-    });
-    add_command.connect_clicked({
-        let commands_list = commands_list.clone();
-        move |_| add_command_row(&commands_list, "", "")
-    });
     cancel.connect_clicked({
         let dialog = dialog.clone();
         move |_| {
@@ -620,14 +999,107 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         }
     });
 
+    add_server.connect_clicked({
+        let servers_data = Rc::clone(&servers_data);
+        let refresh_servers_list = Rc::clone(&refresh_servers_list);
+        let servers_list = servers_list.clone();
+        move |_| {
+            servers_data.borrow_mut().push(Server {
+                name: String::new(),
+                kind: "ssh".into(),
+                host: String::new(),
+                port: String::new(),
+                user: String::new(),
+                password: String::new(),
+                target: String::new(),
+            });
+            refresh_servers_list();
+            let index = servers_data.borrow().len() as i32 - 1;
+            if let Some(row) = servers_list.row_at_index(index) {
+                servers_list.select_row(Some(&row));
+            }
+        }
+    });
+
+    remove_server.connect_clicked({
+        let servers_data = Rc::clone(&servers_data);
+        let current_server = Rc::clone(&current_server);
+        let refresh_servers_list = Rc::clone(&refresh_servers_list);
+        let servers_list = servers_list.clone();
+        move |_| {
+            let index = current_server.get();
+            if index < 0 {
+                return;
+            }
+            {
+                let mut servers = servers_data.borrow_mut();
+                if (index as usize) < servers.len() {
+                    servers.remove(index as usize);
+                }
+            }
+            refresh_servers_list();
+            let next = (index - 1).max(0);
+            if let Some(row) = servers_list.row_at_index(next) {
+                servers_list.select_row(Some(&row));
+            } else {
+                servers_list.select_row(None::<&gtk::ListBoxRow>);
+                current_server.set(-1);
+            }
+        }
+    });
+
+    add_command.connect_clicked({
+        let presets = Rc::clone(&presets);
+        let current_preset = Rc::clone(&current_preset);
+        let refresh_list = Rc::clone(&refresh_list);
+        let commands_list = commands_list.clone();
+        move |_| {
+            presets.borrow_mut().push(Preset {
+                label: String::new(),
+                command: String::new(),
+            });
+            refresh_list();
+            let index = presets.borrow().len() as i32 - 1;
+            current_preset.set(index);
+            if let Some(row) = commands_list.row_at_index(index) {
+                commands_list.select_row(Some(&row));
+            }
+        }
+    });
+
+    remove_command.connect_clicked({
+        let presets = Rc::clone(&presets);
+        let current_preset = Rc::clone(&current_preset);
+        let refresh_list = Rc::clone(&refresh_list);
+        let commands_list = commands_list.clone();
+        move |_| {
+            let index = current_preset.get();
+            if index < 0 {
+                return;
+            }
+            {
+                let mut presets = presets.borrow_mut();
+                if (index as usize) < presets.len() {
+                    presets.remove(index as usize);
+                }
+            }
+            refresh_list();
+            let next = (index - 1).max(0);
+            if let Some(row) = commands_list.row_at_index(next) {
+                commands_list.select_row(Some(&row));
+            } else {
+                commands_list.select_row(None::<&gtk::ListBoxRow>);
+                current_preset.set(-1);
+            }
+        }
+    });
+
     group_dd.connect_selected_notify({
-        let commit_commands = Rc::clone(&commit_commands);
-        let fill_commands = fill_commands.clone();
-        let current_group = Rc::clone(&current_group);
+        let write_group = Rc::clone(&write_group);
+        let load_group = Rc::clone(&load_group);
         move |dd| {
-            commit_commands();
-            current_group.set(dd.selected() as usize);
-            fill_commands(dd.selected() as usize);
+            write_group();
+            load_group(dd.selected() as usize);
         }
     });
 
@@ -636,22 +1108,22 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         let add_group_entry = add_group_entry.clone();
         let refresh_group_dd = refresh_group_dd.clone();
         let group_dd = group_dd.clone();
-        let fill_commands = fill_commands.clone();
-        let current_group = Rc::clone(&current_group);
+        let load_group = Rc::clone(&load_group);
+        let write_group = Rc::clone(&write_group);
         move |_| {
             let name = add_group_entry.text().to_string();
             if name.is_empty() {
                 return;
             }
+            write_group();
             working.borrow_mut().groups.push(Group {
                 name,
                 commands: Vec::new(),
             });
             refresh_group_dd();
-            let index = working.borrow().groups.len().saturating_sub(1);
+            let index = working.borrow().groups.len() - 1;
             group_dd.set_selected(index as u32);
-            current_group.set(index);
-            fill_commands(index);
+            load_group(index);
             add_group_entry.set_text("");
         }
     });
@@ -660,27 +1132,27 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         let working = Rc::clone(&working);
         let refresh_group_dd = refresh_group_dd.clone();
         let group_dd = group_dd.clone();
-        let fill_commands = fill_commands.clone();
-        let current_group = Rc::clone(&current_group);
+        let load_group = Rc::clone(&load_group);
         move |_| {
-            let index = current_group.get();
+            let index = group_dd.selected() as usize;
             if working.borrow().groups.len() <= 1 {
                 return;
             }
             working.borrow_mut().groups.remove(index);
-            let next = working.borrow().groups.len() - 1;
+            let next = working.borrow().groups.len().saturating_sub(1);
             refresh_group_dd();
             group_dd.set_selected(next as u32);
-            current_group.set(next);
-            fill_commands(next);
+            load_group(next);
         }
     });
 
     save.connect_clicked({
         let state = Rc::clone(state);
         let working = Rc::clone(&working);
-        let commit_commands = Rc::clone(&commit_commands);
-        let servers_list = servers_list.clone();
+        let commit_editor = Rc::clone(&commit_editor);
+        let write_group = Rc::clone(&write_group);
+        let commit_server = Rc::clone(&commit_server);
+        let servers_data = Rc::clone(&servers_data);
         let dialog = dialog.clone();
         let scale_spin = scale_spin.clone();
         let upload_check = upload_check.clone();
@@ -690,10 +1162,14 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         let cut_check = cut_check.clone();
         let paste_check = paste_check.clone();
         move |_| {
-            commit_commands();
-            let servers: Vec<Server> = collect_servers(&servers_list)
-                .into_iter()
+            commit_editor();
+            write_group();
+            commit_server();
+            let servers: Vec<Server> = servers_data
+                .borrow()
+                .iter()
                 .filter(|server| !server.name.trim().is_empty() || !server.host.trim().is_empty())
+                .cloned()
                 .collect();
             working.borrow_mut().servers = servers;
             working.borrow_mut().scale_percent = scale_spin.value();
@@ -715,5 +1191,10 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         }
     });
 
+    refresh_servers_list();
+    if let Some(row) = servers_list.row_at_index(0) {
+        servers_list.select_row(Some(&row));
+    }
+    load_group(0);
     dialog.present(Some(&state.window));
 }
