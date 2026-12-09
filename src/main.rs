@@ -192,6 +192,11 @@ struct AppState {
     local_clipboard: RefCell<Option<(Vec<String>, bool)>>,
     clipboard: RefCell<Option<(Vec<String>, bool)>>,
     row_paths: RefCell<HashMap<usize, String>>,
+    remote_checks: RefCell<HashMap<usize, gtk::CheckButton>>,
+    local_row_paths: RefCell<HashMap<usize, String>>,
+    local_checks: RefCell<HashMap<usize, gtk::CheckButton>>,
+    remote_anchor: Cell<i32>,
+    local_anchor: Cell<i32>,
     panes: RefCell<HashMap<usize, Weak<TerminalPane>>>,
     dock_paned: gtk::Paned,
 }
@@ -294,7 +299,7 @@ impl TerminalPane {
             let Some(target) = this_pane.upgrade() else {
                 return false;
             };
-            swap_panes(&source, &target);
+            move_or_swap(&source, &target, &window_state);
             true
         });
         header.add_controller(target);
@@ -643,6 +648,11 @@ fn build_ui(app: &adw::Application) {
         local_clipboard: RefCell::new(None),
         clipboard: RefCell::new(None),
         row_paths: RefCell::new(HashMap::new()),
+        remote_checks: RefCell::new(HashMap::new()),
+        local_row_paths: RefCell::new(HashMap::new()),
+        local_checks: RefCell::new(HashMap::new()),
+        remote_anchor: Cell::new(-1),
+        local_anchor: Cell::new(-1),
         panes: RefCell::new(HashMap::new()),
         dock_paned: terminal_area.clone(),
     });
@@ -788,6 +798,23 @@ fn build_ui(app: &adw::Application) {
         }
     });
     remote_list.add_controller(remote_menu);
+
+    let local_menu = gtk::GestureClick::new();
+    local_menu.set_button(3);
+    local_menu.set_propagation_phase(gtk::PropagationPhase::Capture);
+    local_menu.connect_pressed({
+        let state = Rc::clone(&state);
+        move |_, _, x, y| {
+            if let Some(row) = state.local_list.row_at_y(y as i32) {
+                let key = row.as_ptr() as usize;
+                let path = state.local_row_paths.borrow().get(&key).cloned();
+                if let Some(path) = path {
+                    show_local_menu(&state, &path, x, y);
+                }
+            }
+        }
+    });
+    local_list.add_controller(local_menu);
 
     attach_drop(&local_list, {
         let state = Rc::clone(&state);
@@ -1058,6 +1085,101 @@ fn swap_panes(a: &Rc<TerminalPane>, b: &Rc<TerminalPane>) {
     }
 }
 
+fn move_or_swap(source: &Rc<TerminalPane>, target: &Rc<TerminalPane>, state: &Rc<AppState>) {
+    let (Some(source_parent), Some(target_parent)) = (source.root.parent(), target.root.parent())
+    else {
+        return;
+    };
+    if Rc::ptr_eq(source, target) {
+        return;
+    }
+    if source_parent == target_parent && source_parent.is::<gtk::Paned>() {
+        swap_panes(source, target);
+        return;
+    }
+
+    let source_root: gtk::Widget = source.root.clone().upcast();
+    let mut emptied_page = false;
+
+    if let Some(paned) = source_parent.downcast_ref::<gtk::Paned>() {
+        let sibling = if paned.start_child().as_ref() == Some(&source_root) {
+            paned.end_child()
+        } else {
+            paned.start_child()
+        };
+        paned.set_start_child(None::<&gtk::Widget>);
+        paned.set_end_child(None::<&gtk::Widget>);
+        if let Some(sibling) = sibling {
+            if let Some(grand) = paned.parent() {
+                let paned_widget: gtk::Widget = paned.clone().upcast();
+                if let Some(outer) = grand.downcast_ref::<gtk::Paned>() {
+                    if outer.start_child().as_ref() == Some(&paned_widget) {
+                        outer.set_start_child(Some(&sibling));
+                    } else {
+                        outer.set_end_child(Some(&sibling));
+                    }
+                } else if let Some(holder) = grand.downcast_ref::<gtk::Box>() {
+                    holder.remove(paned);
+                    holder.append(&sibling);
+                }
+            }
+        }
+    } else if let Some(holder) = source_parent.downcast_ref::<gtk::Box>() {
+        holder.remove(&source.root);
+        emptied_page = holder.first_child().is_none();
+    }
+
+    insert_beside(target, &source.root);
+
+    if emptied_page {
+        close_holder_page(state, &source_parent);
+    }
+
+    *state.active.borrow_mut() = Some(source.clone());
+    source.terminal.grab_focus();
+    schedule_refresh(state);
+}
+
+fn insert_beside(target: &Rc<TerminalPane>, root: &gtk::Box) {
+    let Some(parent) = target.root.parent() else {
+        return;
+    };
+    let paned = gtk::Paned::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .resize_start_child(true)
+        .resize_end_child(true)
+        .position(520)
+        .build();
+    if let Some(outer) = parent.downcast_ref::<gtk::Paned>() {
+        let target_widget: gtk::Widget = target.root.clone().upcast();
+        if outer.start_child().as_ref() == Some(&target_widget) {
+            outer.set_start_child(Some(&paned));
+        } else {
+            outer.set_end_child(Some(&paned));
+        }
+        paned.set_start_child(Some(&target.root));
+        paned.set_end_child(Some(root));
+    } else if let Some(holder) = parent.downcast_ref::<gtk::Box>() {
+        holder.remove(&target.root);
+        holder.append(&paned);
+        paned.set_start_child(Some(&target.root));
+        paned.set_end_child(Some(root));
+    }
+}
+
+fn close_holder_page(state: &Rc<AppState>, holder: &gtk::Widget) {
+    let pages = state.tabs.pages();
+    for index in 0..pages.n_items() {
+        let Some(page) = pages.item(index).and_downcast::<adw::TabPage>() else {
+            continue;
+        };
+        if page.child().as_ptr() == holder.as_ptr() {
+            state.tabs.close_page(&page);
+            return;
+        }
+    }
+}
+
 fn schedule_refresh(state: &Rc<AppState>) {
     let state = Rc::clone(state);
     glib::idle_add_local_once(move || {
@@ -1120,35 +1242,6 @@ fn row_with_icon(name: &str, is_dir: bool) -> gtk::ListBoxRow {
     row
 }
 
-fn attach_menu(row: &gtk::ListBoxRow, items: Vec<(&str, Box<dyn Fn()>)>) {
-    let popover = gtk::Popover::new();
-    let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
-    for (label, action) in items {
-        let button = gtk::Button::with_label(label);
-        button.add_css_class("flat");
-        let popover = popover.clone();
-        button.connect_clicked(move |_| {
-            popover.popdown();
-            action();
-        });
-        box_.append(&button);
-    }
-    popover.set_child(Some(&box_));
-    let gesture = gtk::GestureClick::new();
-    gesture.set_button(3);
-    gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let menu = popover.clone();
-    let row_for_menu = row.clone();
-    gesture.connect_pressed(move |_, _, x, y| {
-        menu.set_parent(&row_for_menu);
-        let rect = gdk::Rectangle::new(x as i32, y as i32, 1, 1);
-        menu.set_pointing_to(Some(&rect));
-        menu.popup();
-    });
-    popover.connect_closed(|popover| popover.unparent());
-    row.add_controller(gesture);
-}
-
 fn on_click(row: &gtk::ListBoxRow, action: impl Fn() + 'static) {
     let gesture = gtk::GestureClick::new();
     gesture.set_button(1);
@@ -1162,7 +1255,14 @@ fn on_click(row: &gtk::ListBoxRow, action: impl Fn() + 'static) {
     row.add_controller(gesture);
 }
 
-fn on_click_count(row: &gtk::ListBoxRow, action: impl Fn(i32) + 'static) {
+fn shift_held(gesture: &gtk::GestureClick) -> bool {
+    gesture
+        .current_event()
+        .map(|event| event.modifier_state().contains(gdk::ModifierType::SHIFT_MASK))
+        .unwrap_or(false)
+}
+
+fn on_click_mods(row: &gtk::ListBoxRow, action: impl Fn(i32, bool) + 'static) {
     let gesture = gtk::GestureClick::new();
     gesture.set_button(1);
     gesture.connect_released(move |gesture, n_press, _, _| {
@@ -1170,7 +1270,7 @@ fn on_click_count(row: &gtk::ListBoxRow, action: impl Fn(i32) + 'static) {
             return;
         }
         gesture.set_state(gtk::EventSequenceState::Claimed);
-        action(n_press);
+        action(n_press, shift_held(gesture));
     });
     row.add_controller(gesture);
 }
@@ -1219,6 +1319,9 @@ fn ssh_endpoint(state: &Rc<AppState>) -> Option<(String, String)> {
 fn show_local(state: &Rc<AppState>) {
     clear_list(&state.local_list);
     state.local_selected.borrow_mut().clear();
+    state.local_row_paths.borrow_mut().clear();
+    state.local_checks.borrow_mut().clear();
+    state.local_anchor.set(-1);
     update_local_buttons(state);
     let cwd = state.local_cwd.borrow().clone();
     state.local_path.set_text(&format!("本地 · {cwd}"));
@@ -1251,6 +1354,8 @@ fn show_local(state: &Rc<AppState>) {
         let row = row_with_icon(&name, is_dir);
         if is_dir {
             let path = path.to_string_lossy().to_string();
+            let key = row.as_ptr() as usize;
+            state.local_row_paths.borrow_mut().insert(key, path.clone());
             let check = gtk::CheckButton::new();
             check.set_active(false);
             check.set_can_target(false);
@@ -1258,15 +1363,22 @@ fn show_local(state: &Rc<AppState>) {
             if let Some(line) = row.child().and_downcast::<gtk::Box>() {
                 line.prepend(&check);
             }
+            state.local_checks.borrow_mut().insert(key, check.clone());
             let sel_state = Rc::clone(state);
             let sel_path = path.clone();
             let nav_state = Rc::clone(state);
             let nav_path = path.clone();
             let check_toggle = check.clone();
-            on_click_count(&row, move |n_press| {
+            let row_for_index = row.clone();
+            on_click_mods(&row, move |n_press, shift| {
                 if n_press >= 2 {
                     *nav_state.local_cwd.borrow_mut() = nav_path.clone();
                     show_local(&nav_state);
+                    return;
+                }
+                if shift && sel_state.local_anchor.get() >= 0 {
+                    let to = row_for_index.index();
+                    select_local_range(&sel_state, sel_state.local_anchor.get(), to);
                     return;
                 }
                 let now = !check_toggle.is_active();
@@ -1278,10 +1390,13 @@ fn show_local(state: &Rc<AppState>) {
                     selected.remove(&sel_path);
                 }
                 drop(selected);
+                sel_state.local_anchor.set(row_for_index.index());
                 update_local_buttons(&sel_state);
             });
         } else {
             let path = path.to_string_lossy().to_string();
+            let key = row.as_ptr() as usize;
+            state.local_row_paths.borrow_mut().insert(key, path.clone());
             let check = gtk::CheckButton::new();
             check.set_active(false);
             check.set_can_target(false);
@@ -1289,10 +1404,17 @@ fn show_local(state: &Rc<AppState>) {
             if let Some(line) = row.child().and_downcast::<gtk::Box>() {
                 line.prepend(&check);
             }
+            state.local_checks.borrow_mut().insert(key, check.clone());
             let sel_state = Rc::clone(state);
             let sel_path = path.clone();
             let check_toggle = check.clone();
-            on_click(&row, move || {
+            let row_for_index = row.clone();
+            on_click_mods(&row, move |_n_press, shift| {
+                if shift && sel_state.local_anchor.get() >= 0 {
+                    let to = row_for_index.index();
+                    select_local_range(&sel_state, sel_state.local_anchor.get(), to);
+                    return;
+                }
                 let now = !check_toggle.is_active();
                 check_toggle.set_active(now);
                 let mut selected = sel_state.local_selected.borrow_mut();
@@ -1302,20 +1424,10 @@ fn show_local(state: &Rc<AppState>) {
                     selected.remove(&sel_path);
                 }
                 drop(selected);
+                sel_state.local_anchor.set(row_for_index.index());
                 update_local_buttons(&sel_state);
             });
             if ssh_endpoint(state).is_some() {
-                let upload_path = path.clone();
-                attach_menu(
-                    &row,
-                    vec![(
-                        "上传到远程目录",
-                        Box::new({
-                            let state = Rc::clone(state);
-                            move || upload_path_now(&state, &upload_path)
-                        }),
-                    )],
-                );
                 attach_drag(&row, format!("local:{path}"));
             }
         }
@@ -1393,6 +1505,8 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
 
     state.selected_remote.borrow_mut().clear();
     state.row_paths.borrow_mut().clear();
+    state.remote_checks.borrow_mut().clear();
+    state.remote_anchor.set(-1);
     update_selection_buttons(state);
 
     for line in lines {
@@ -1405,6 +1519,8 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
         let path = remote_join(&cwd, &name);
         let row = row_with_icon(&name, is_dir);
         if is_dir {
+            let key = row.as_ptr() as usize;
+            state.row_paths.borrow_mut().insert(key, path.clone());
             let check = gtk::CheckButton::new();
             check.set_active(false);
             check.set_can_target(false);
@@ -1412,15 +1528,22 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
             if let Some(line) = row.child().and_downcast::<gtk::Box>() {
                 line.prepend(&check);
             }
+            state.remote_checks.borrow_mut().insert(key, check.clone());
             let sel_state = Rc::clone(state);
             let sel_path = path.clone();
             let nav_state = Rc::clone(state);
             let nav_path = path.clone();
             let check_toggle = check.clone();
-            on_click_count(&row, move |n_press| {
+            let row_for_index = row.clone();
+            on_click_mods(&row, move |n_press, shift| {
                 if n_press >= 2 {
                     *nav_state.remote_cwd.borrow_mut() = nav_path.clone();
                     refresh_remote(&nav_state);
+                    return;
+                }
+                if shift && sel_state.remote_anchor.get() >= 0 {
+                    let to = row_for_index.index();
+                    select_remote_range(&sel_state, sel_state.remote_anchor.get(), to);
                     return;
                 }
                 let now = !check_toggle.is_active();
@@ -1432,13 +1555,12 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
                     selected.remove(&sel_path);
                 }
                 drop(selected);
+                sel_state.remote_anchor.set(row_for_index.index());
                 update_selection_buttons(&sel_state);
             });
         } else {
-            state
-                .row_paths
-                .borrow_mut()
-                .insert(row.as_ptr() as usize, path.clone());
+            let key = row.as_ptr() as usize;
+            state.row_paths.borrow_mut().insert(key, path.clone());
             let check = gtk::CheckButton::new();
             check.set_active(false);
             check.set_can_target(false);
@@ -1446,10 +1568,17 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
             if let Some(line) = row.child().and_downcast::<gtk::Box>() {
                 line.prepend(&check);
             }
+            state.remote_checks.borrow_mut().insert(key, check.clone());
             let sel_state = Rc::clone(state);
             let sel_path = path.clone();
             let check_toggle = check.clone();
-            on_click(&row, move || {
+            let row_for_index = row.clone();
+            on_click_mods(&row, move |_n_press, shift| {
+                if shift && sel_state.remote_anchor.get() >= 0 {
+                    let to = row_for_index.index();
+                    select_remote_range(&sel_state, sel_state.remote_anchor.get(), to);
+                    return;
+                }
                 let now = !check_toggle.is_active();
                 check_toggle.set_active(now);
                 let mut selected = sel_state.selected_remote.borrow_mut();
@@ -1459,6 +1588,7 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
                     selected.remove(&sel_path);
                 }
                 drop(selected);
+                sel_state.remote_anchor.set(row_for_index.index());
                 update_selection_buttons(&sel_state);
             });
 
@@ -1571,11 +1701,6 @@ fn upload_file(state: &Rc<AppState>, local_path: &str, remote_dir: &str) {
         };
         let _ = tx.send(message);
     });
-}
-
-fn upload_path_now(state: &Rc<AppState>, local_path: &str) {
-    let remote = state.remote_cwd.borrow().clone();
-    upload_file(state, local_path, &remote);
 }
 
 fn upload_to_remote(state: &Rc<AppState>) {
@@ -1693,6 +1818,169 @@ fn spec_from_server(server: &Server) -> SessionSpec {
             }
         }
     }
+}
+
+fn select_remote_range(state: &Rc<AppState>, from: i32, to: i32) {
+    let (low, high) = if from <= to { (from, to) } else { (to, from) };
+    let mut selected = state.selected_remote.borrow_mut();
+    for index in low..=high {
+        let Some(row) = state.remote_list.row_at_index(index) else { continue };
+        let key = row.as_ptr() as usize;
+        if let Some(check) = state.remote_checks.borrow().get(&key) {
+            check.set_active(true);
+        }
+        if let Some(path) = state.row_paths.borrow().get(&key) {
+            selected.insert(path.clone());
+        }
+    }
+    drop(selected);
+    update_selection_buttons(state);
+}
+
+fn select_local_range(state: &Rc<AppState>, from: i32, to: i32) {
+    let (low, high) = if from <= to { (from, to) } else { (to, from) };
+    let mut selected = state.local_selected.borrow_mut();
+    for index in low..=high {
+        let Some(row) = state.local_list.row_at_index(index) else { continue };
+        let key = row.as_ptr() as usize;
+        if let Some(check) = state.local_checks.borrow().get(&key) {
+            check.set_active(true);
+        }
+        if let Some(path) = state.local_row_paths.borrow().get(&key) {
+            selected.insert(path.clone());
+        }
+    }
+    drop(selected);
+    update_local_buttons(state);
+}
+
+fn selected_or_local(state: &Rc<AppState>, path: &str) -> Vec<String> {
+    let selected = state.local_selected.borrow();
+    if selected.contains(path) {
+        selected.iter().cloned().collect()
+    } else {
+        vec![path.to_string()]
+    }
+}
+
+fn set_local_clipboard_paths(state: &Rc<AppState>, paths: Vec<String>, cut: bool) {
+    *state.local_clipboard.borrow_mut() = Some((paths, cut));
+    update_local_buttons(state);
+}
+
+fn upload_paths(state: &Rc<AppState>, paths: Vec<String>) {
+    let Some(_) = ssh_endpoint(state) else { return };
+    let remote = state.remote_cwd.borrow().clone();
+    for path in paths {
+        upload_file(state, &path, &remote);
+    }
+}
+
+fn delete_local_paths(state: &Rc<AppState>, paths: Vec<String>) {
+    if paths.is_empty() {
+        return;
+    }
+    let body = format!("将删除 {} 个本地文件，此操作不可撤销。", paths.len());
+    let dialog = adw::AlertDialog::new(Some("删除本地文件"), Some(body.as_str()));
+    dialog.add_response("cancel", "取消");
+    dialog.add_response("delete", "删除");
+    dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+    dialog.set_close_response("cancel");
+    let state = Rc::clone(state);
+    let window = state.window.clone();
+    dialog.connect_response(None, move |_dialog: &adw::AlertDialog, response: &str| {
+        if response != "delete" {
+            return;
+        }
+        let mut failed = Vec::new();
+        for path in &paths {
+            let result = if std::path::Path::new(path).is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+            if let Err(err) = result {
+                failed.push(format!("{path}: {err}"));
+            }
+        }
+        state.local_selected.borrow_mut().clear();
+        show_local(&state);
+        update_local_buttons(&state);
+        if !failed.is_empty() {
+            alert(&state.window, "删除失败", &failed.join("\n"));
+        }
+    });
+    dialog.present(Some(&window));
+}
+
+fn show_local_menu(state: &Rc<AppState>, path: &str, x: f64, y: f64) {
+    let popover = gtk::Popover::new();
+    let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    let add = |label: &str, action: Box<dyn Fn()>| {
+        let button = gtk::Button::with_label(label);
+        button.add_css_class("flat");
+        let popover = popover.clone();
+        button.connect_clicked(move |_| {
+            popover.popdown();
+            action();
+        });
+        box_.append(&button);
+    };
+
+    if ssh_endpoint(state).is_some() {
+        let upload_state = Rc::clone(state);
+        let upload_path = path.to_string();
+        add(
+            "上传到远程目录",
+            Box::new(move || {
+                let paths = selected_or_local(&upload_state, &upload_path);
+                upload_paths(&upload_state, paths);
+            }),
+        );
+    }
+
+    let copy_state = Rc::clone(state);
+    let copy_path = path.to_string();
+    add(
+        "复制",
+        Box::new(move || {
+            let paths = selected_or_local(&copy_state, &copy_path);
+            set_local_clipboard_paths(&copy_state, paths, false);
+        }),
+    );
+
+    let cut_state = Rc::clone(state);
+    let cut_path = path.to_string();
+    add(
+        "剪切",
+        Box::new(move || {
+            let paths = selected_or_local(&cut_state, &cut_path);
+            set_local_clipboard_paths(&cut_state, paths, true);
+        }),
+    );
+
+    let paste_state = Rc::clone(state);
+    add(
+        "粘贴",
+        Box::new(move || paste_into_local(&paste_state)),
+    );
+
+    let delete_state = Rc::clone(state);
+    let delete_path = path.to_string();
+    add(
+        "删除",
+        Box::new(move || {
+            let paths = selected_or_local(&delete_state, &delete_path);
+            delete_local_paths(&delete_state, paths);
+        }),
+    );
+
+    popover.set_child(Some(&box_));
+    popover.set_parent(&state.local_list);
+    let rect = gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+    popover.set_pointing_to(Some(&rect));
+    popover.popup();
+    popover.connect_closed(|popover| popover.unparent());
 }
 
 fn show_file_menu(state: &Rc<AppState>, path: &str, x: f64, y: f64) {
@@ -1900,14 +2188,8 @@ fn copy_remote_selection(state: &Rc<AppState>, cut: bool) {
 }
 
 fn upload_selected(state: &Rc<AppState>) {
-    let Some(_) = ssh_endpoint(state) else {
-        return;
-    };
-    let remote = state.remote_cwd.borrow().clone();
     let paths: Vec<String> = state.local_selected.borrow().iter().cloned().collect();
-    for path in paths {
-        upload_file(state, &path, &remote);
-    }
+    upload_paths(state, paths);
 }
 
 fn copy_local_selection(state: &Rc<AppState>, cut: bool) {
@@ -1940,40 +2222,7 @@ fn paste_into_local(state: &Rc<AppState>) {
 
 fn delete_local_selected(state: &Rc<AppState>) {
     let paths: Vec<String> = state.local_selected.borrow().iter().cloned().collect();
-    if paths.is_empty() {
-        return;
-    }
-    let body = format!("将删除 {} 个本地文件，此操作不可撤销。", paths.len());
-    let dialog = adw::AlertDialog::new(Some("删除本地文件"), Some(body.as_str()));
-    dialog.add_response("cancel", "取消");
-    dialog.add_response("delete", "删除");
-    dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
-    dialog.set_close_response("cancel");
-    let state = Rc::clone(state);
-    let window = state.window.clone();
-    dialog.connect_response(None, move |_dialog: &adw::AlertDialog, response: &str| {
-        if response != "delete" {
-            return;
-        }
-        let mut failed = Vec::new();
-        for path in &paths {
-            let result = if std::path::Path::new(path).is_dir() {
-                std::fs::remove_dir_all(path)
-            } else {
-                std::fs::remove_file(path)
-            };
-            if let Err(err) = result {
-                failed.push(format!("{path}: {err}"));
-            }
-        }
-        state.local_selected.borrow_mut().clear();
-        show_local(&state);
-        update_local_buttons(&state);
-        if !failed.is_empty() {
-            alert(&state.window, "删除失败", &failed.join("\n"));
-        }
-    });
-    dialog.present(Some(&window));
+    delete_local_paths(state, paths);
 }
 
 fn download_selected(state: &Rc<AppState>) {
