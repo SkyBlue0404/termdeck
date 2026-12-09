@@ -1239,5 +1239,7 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
     load_group(0);
     dialog.present(Some(&state.window));
     let adjust = scroller.vadjustment();
-    glib::idle_add_local_once(move || adjust.set_value(0.0));
+    glib::timeout_add_local_once(Duration::from_millis(200), move || {
+        adjust.set_value(0.0);
+    });
 }
