@@ -561,18 +561,34 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
             }
             for server in servers_data.borrow().iter() {
                 let row = gtk::ListBoxRow::new();
-                let text = if server.name.trim().is_empty() {
+                row.add_css_class("preview-row");
+                let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+                line.set_margin_start(8);
+                line.set_margin_end(8);
+                line.set_margin_top(6);
+                line.set_margin_bottom(6);
+                line.append(&gtk::Image::from_icon_name("network-server-symbolic"));
+                let texts = gtk::Box::new(gtk::Orientation::Vertical, 1);
+                texts.set_hexpand(true);
+                let name = if server.name.trim().is_empty() {
                     "(未命名)"
                 } else {
                     server.name.as_str()
                 };
-                let label = gtk::Label::new(Some(text));
-                label.set_xalign(0.0);
-                label.set_margin_start(8);
-                label.set_margin_end(8);
-                label.set_margin_top(4);
-                label.set_margin_bottom(4);
-                row.set_child(Some(&label));
+                let title = gtk::Label::new(Some(name));
+                title.add_css_class("preview-title");
+                title.set_xalign(0.0);
+                let subtitle = gtk::Label::new(Some(&format!(
+                    "{} · {}",
+                    server.kind.to_uppercase(),
+                    if server.host.is_empty() { "-" } else { &server.host }
+                )));
+                subtitle.add_css_class("field-label");
+                subtitle.set_xalign(0.0);
+                texts.append(&title);
+                texts.append(&subtitle);
+                line.append(&texts);
+                row.set_child(Some(&line));
                 servers_list.append(&row);
             }
         })
@@ -672,7 +688,9 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
     });
 
     let add_server = gtk::Button::with_label("添加服务器");
+    add_server.add_css_class("settings-button");
     let remove_server = gtk::Button::with_label("删除服务器");
+    remove_server.add_css_class("settings-button");
 
     // ---- Preset commands: list on the left, one editor on the right ----
     let presets: Rc<RefCell<Vec<Preset>>> = Rc::new(RefCell::new(Vec::new()));
@@ -740,31 +758,179 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         })
     };
 
-    let refresh_list = {
+    let refresh_slot: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let refresh_list: Rc<dyn Fn()> = {
         let presets = Rc::clone(&presets);
         let commands_list = commands_list.clone();
+        let refresh_slot = Rc::clone(&refresh_slot);
         Rc::new(move || {
             while let Some(row) = commands_list.row_at_index(0) {
                 commands_list.remove(&row);
             }
-            for preset in presets.borrow().iter() {
-                let row = gtk::ListBoxRow::new();
-                let text = if preset.label.trim().is_empty() {
-                    "(未命名)"
-                } else {
-                    preset.label.as_str()
+            let len = presets.borrow().len();
+            for index in 0..len {
+                let text = {
+                    let presets = presets.borrow();
+                    let label = &presets[index].label;
+                    if label.trim().is_empty() {
+                        "(未命名)".to_string()
+                    } else {
+                        label.clone()
+                    }
                 };
-                let label = gtk::Label::new(Some(text));
+                let row = gtk::ListBoxRow::new();
+                row.add_css_class("preview-row");
+                let line = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+                line.set_margin_start(8);
+                line.set_margin_end(4);
+                line.set_margin_top(4);
+                line.set_margin_bottom(4);
+                let label = gtk::Label::new(Some(&text));
+                label.add_css_class("preview-title");
                 label.set_xalign(0.0);
-                label.set_margin_start(8);
-                label.set_margin_end(8);
-                label.set_margin_top(4);
-                label.set_margin_bottom(4);
-                row.set_child(Some(&label));
+                label.set_hexpand(true);
+                let up = gtk::Button::from_icon_name("go-up-symbolic");
+                up.add_css_class("flat");
+                up.set_tooltip_text(Some("上移"));
+                up.set_sensitive(index > 0);
+                up.set_can_focus(false);
+                let down = gtk::Button::from_icon_name("go-down-symbolic");
+                down.add_css_class("flat");
+                down.set_tooltip_text(Some("下移"));
+                down.set_sensitive(index + 1 < len);
+                down.set_can_focus(false);
+                let delete = gtk::Button::from_icon_name("user-trash-symbolic");
+                delete.add_css_class("flat");
+                delete.set_tooltip_text(Some("删除"));
+                delete.set_can_focus(false);
+
+                up.connect_clicked({
+                    let presets = Rc::clone(&presets);
+                    let refresh_slot = Rc::clone(&refresh_slot);
+                    let commands_list = commands_list.clone();
+                    move |_| {
+                        if index == 0 {
+                            return;
+                        }
+                        presets.borrow_mut().swap(index, index - 1);
+                        if let Some(refresh) = refresh_slot.borrow().as_ref() {
+                            refresh();
+                        }
+                        if let Some(row) = commands_list.row_at_index((index - 1) as i32) {
+                            commands_list.select_row(Some(&row));
+                        }
+                    }
+                });
+                down.connect_clicked({
+                    let presets = Rc::clone(&presets);
+                    let refresh_slot = Rc::clone(&refresh_slot);
+                    let commands_list = commands_list.clone();
+                    move |_| {
+                        {
+                            let len = presets.borrow().len();
+                            if index + 1 >= len {
+                                return;
+                            }
+                        }
+                        presets.borrow_mut().swap(index, index + 1);
+                        if let Some(refresh) = refresh_slot.borrow().as_ref() {
+                            refresh();
+                        }
+                        if let Some(row) = commands_list.row_at_index((index + 1) as i32) {
+                            commands_list.select_row(Some(&row));
+                        }
+                    }
+                });
+                delete.connect_clicked({
+                    let presets = Rc::clone(&presets);
+                    let refresh_slot = Rc::clone(&refresh_slot);
+                    let commands_list = commands_list.clone();
+                    move |_| {
+                        {
+                            let mut presets = presets.borrow_mut();
+                            if index < presets.len() {
+                                presets.remove(index);
+                            }
+                        }
+                        if let Some(refresh) = refresh_slot.borrow().as_ref() {
+                            refresh();
+                        }
+                        let next = index.saturating_sub(1);
+                        if let Some(row) = commands_list.row_at_index(next as i32) {
+                            commands_list.select_row(Some(&row));
+                        } else {
+                            commands_list.select_row(None::<&gtk::ListBoxRow>);
+                        }
+                    }
+                });
+
+                line.append(&label);
+                line.append(&up);
+                line.append(&down);
+                line.append(&delete);
+                row.set_child(Some(&line));
+
+                attach_drag(&row, format!("cmd:{index}"));
+                attach_drop(&row, {
+                    let presets = Rc::clone(&presets);
+                    let refresh_slot = Rc::clone(&refresh_slot);
+                    let commands_list = commands_list.clone();
+                    move |payload| {
+                        let Some(from) = payload.strip_prefix("cmd:") else {
+                            return;
+                        };
+                        let Ok(from) = from.parse::<usize>() else {
+                            return;
+                        };
+                        if from == index {
+                            return;
+                        }
+                        let item = {
+                            let mut presets = presets.borrow_mut();
+                            if from >= presets.len() {
+                                return;
+                            }
+                            presets.remove(from)
+                        };
+                        let to = if from < index { index - 1 } else { index };
+                        presets.borrow_mut().insert(to, item);
+                        if let Some(refresh) = refresh_slot.borrow().as_ref() {
+                            refresh();
+                        }
+                        if let Some(row) = commands_list.row_at_index(to as i32) {
+                            commands_list.select_row(Some(&row));
+                        }
+                    }
+                });
                 commands_list.append(&row);
             }
+
         })
     };
+    *refresh_slot.borrow_mut() = Some(Rc::clone(&refresh_list));
+
+    let add_command_button = gtk::Button::with_label("＋ 添加命令");
+    add_command_button.add_css_class("flat");
+    add_command_button.add_css_class("preview-row");
+    add_command_button.set_halign(gtk::Align::Fill);
+    add_command_button.connect_clicked({
+        let presets = Rc::clone(&presets);
+        let refresh_slot = Rc::clone(&refresh_slot);
+        let commands_list = commands_list.clone();
+        move |_| {
+            presets.borrow_mut().push(Preset {
+                label: String::new(),
+                command: String::new(),
+            });
+            if let Some(refresh) = refresh_slot.borrow().as_ref() {
+                refresh();
+            }
+            let last = presets.borrow().len() as i32 - 1;
+            if let Some(row) = commands_list.row_at_index(last) {
+                commands_list.select_row(Some(&row));
+            }
+        }
+    });
 
     let load_group = {
         let working = Rc::clone(&working);
@@ -840,6 +1006,9 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
             match row {
                 Some(row) => {
                     let index = row.index();
+                    if index as usize >= presets.borrow().len() {
+                        return;
+                    }
                     let preset = presets.borrow().get(index as usize).cloned();
                     loading.set(true);
                     current_preset.set(index);
@@ -887,12 +1056,12 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         move |_| commit_editor()
     });
 
-    let add_command = gtk::Button::with_label("添加命令");
-    let remove_command = gtk::Button::with_label("删除命令");
     let add_group_entry = gtk::Entry::new();
     add_group_entry.set_placeholder_text(Some("新分组名称"));
     let add_group = gtk::Button::with_label("添加分组");
+    add_group.add_css_class("settings-button");
     let remove_group = gtk::Button::with_label("删除当前分组");
+    remove_group.add_css_class("settings-button");
 
     // ---- Appearance and scale ----
     let upload_check = gtk::CheckButton::with_label("上传");
@@ -970,8 +1139,11 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
     commands_card.append(&group_line);
 
     let command_split = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    command_split.set_height_request(220);
-    command_split.append(&commands_scroller);
+    command_split.set_height_request(240);
+    let commands_column = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    commands_column.append(&commands_scroller);
+    commands_column.append(&add_command_button);
+    command_split.append(&commands_column);
     let editor_column = gtk::Box::new(gtk::Orientation::Vertical, 4);
     editor_column.set_hexpand(true);
     let name_label = gtk::Label::new(Some("按钮名称"));
@@ -982,11 +1154,6 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
     editor_column.append(&editor);
     command_split.append(&editor_column);
     commands_card.append(&command_split);
-
-    let command_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    command_buttons.append(&add_command);
-    command_buttons.append(&remove_command);
-    commands_card.append(&command_buttons);
 
     let new_group_line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     new_group_line.append(&add_group_entry);
@@ -1085,52 +1252,6 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
             } else {
                 servers_list.select_row(None::<&gtk::ListBoxRow>);
                 current_server.set(-1);
-            }
-        }
-    });
-
-    add_command.connect_clicked({
-        let presets = Rc::clone(&presets);
-        let current_preset = Rc::clone(&current_preset);
-        let refresh_list = Rc::clone(&refresh_list);
-        let commands_list = commands_list.clone();
-        move |_| {
-            presets.borrow_mut().push(Preset {
-                label: String::new(),
-                command: String::new(),
-            });
-            refresh_list();
-            let index = presets.borrow().len() as i32 - 1;
-            current_preset.set(index);
-            if let Some(row) = commands_list.row_at_index(index) {
-                commands_list.select_row(Some(&row));
-            }
-        }
-    });
-
-    remove_command.connect_clicked({
-        let presets = Rc::clone(&presets);
-        let current_preset = Rc::clone(&current_preset);
-        let refresh_list = Rc::clone(&refresh_list);
-        let commands_list = commands_list.clone();
-        move |_| {
-            let index = current_preset.get();
-            if index < 0 {
-                return;
-            }
-            {
-                let mut presets = presets.borrow_mut();
-                if (index as usize) < presets.len() {
-                    presets.remove(index as usize);
-                }
-            }
-            refresh_list();
-            let next = (index - 1).max(0);
-            if let Some(row) = commands_list.row_at_index(next) {
-                commands_list.select_row(Some(&row));
-            } else {
-                commands_list.select_row(None::<&gtk::ListBoxRow>);
-                current_preset.set(-1);
             }
         }
     });
@@ -1239,7 +1360,14 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
     load_group(0);
     dialog.present(Some(&state.window));
     let adjust = scroller.vadjustment();
-    glib::timeout_add_local_once(Duration::from_millis(200), move || {
+    let ticks = std::rc::Rc::new(Cell::new(0));
+    glib::timeout_add_local(Duration::from_millis(150), move || {
         adjust.set_value(0.0);
+        ticks.set(ticks.get() + 1);
+        if ticks.get() >= 8 {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
     });
 }
