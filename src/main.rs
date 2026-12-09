@@ -517,7 +517,7 @@ fn build_ui(app: &adw::Application) {
     local_paste_sel.add_css_class("flat");
     local_paste_sel.set_sensitive(false);
     local_paste_sel.set_visible(false);
-    let local_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let local_actions = gtk::Box::new(gtk::Orientation::Horizontal, 3);
     local_actions.add_css_class("dock-actions");
     local_actions.set_halign(gtk::Align::Start);
     local_actions.append(&select_all_local);
@@ -573,7 +573,7 @@ fn build_ui(app: &adw::Application) {
     remote_top.append(&remote_path);
     remote_top.append(&upload_button);
     remote_top.append(&remote_refresh);
-    let remote_actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let remote_actions = gtk::Box::new(gtk::Orientation::Horizontal, 3);
     remote_actions.add_css_class("dock-actions");
     remote_actions.set_halign(gtk::Align::Start);
     remote_actions.append(&select_all_remote);
@@ -1576,6 +1576,22 @@ fn show_local(state: &Rc<AppState>) {
                 line.prepend(&check);
             }
             state.local_checks.borrow_mut().insert(key, check.clone());
+            attach_drag(&row, format!("local:{path}"));
+            let drop_state = Rc::clone(state);
+            let drop_path = path.clone();
+            attach_drop(&row, move |payload| {
+                if let Some(remote) = payload.strip_prefix("remote:") {
+                    if let Some((control, dest)) = ssh_endpoint(&drop_state) {
+                        download(
+                            &drop_state,
+                            &control,
+                            &dest,
+                            remote,
+                            std::path::Path::new(&drop_path),
+                        );
+                    }
+                }
+            });
             let sel_state = Rc::clone(state);
             let sel_path = path.clone();
             let nav_state = Rc::clone(state);
@@ -1641,9 +1657,7 @@ fn show_local(state: &Rc<AppState>) {
                 sel_state.local_anchor.set(row_for_index.index());
                 update_local_buttons(&sel_state);
             });
-            if ssh_endpoint(state).is_some() {
-                attach_drag(&row, format!("local:{path}"));
-            }
+            attach_drag(&row, format!("local:{path}"));
         }
         state.local_list.append(&row);
     }
@@ -1744,6 +1758,14 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
                 line.prepend(&check);
             }
             state.remote_checks.borrow_mut().insert(key, check.clone());
+            attach_drag(&row, format!("remote:{path}"));
+            let drop_state = Rc::clone(state);
+            let drop_path = path.clone();
+            attach_drop(&row, move |payload| {
+                if let Some(local) = payload.strip_prefix("local:") {
+                    upload_file(&drop_state, local, &drop_path);
+                }
+            });
             let sel_state = Rc::clone(state);
             let sel_path = path.clone();
             let nav_state = Rc::clone(state);
@@ -2405,10 +2427,11 @@ fn update_selection_buttons(state: &Rc<AppState>) {
     state.delete_sel.set_label("删除");
     state.copy_sel.set_label("复制");
     state.cut_sel.set_label("剪切");
-    state.download_sel.set_sensitive(count > 0);
-    state.delete_sel.set_sensitive(count > 0);
-    state.copy_sel.set_sensitive(count > 0);
-    state.cut_sel.set_sensitive(count > 0);
+    let ssh = ssh_endpoint(state).is_some();
+    state.download_sel.set_sensitive(count > 0 && ssh);
+    state.delete_sel.set_sensitive(count > 0 && ssh);
+    state.copy_sel.set_sensitive(count > 0 && ssh);
+    state.cut_sel.set_sensitive(count > 0 && ssh);
     let clip_count = state
         .clipboard
         .borrow()
@@ -2416,7 +2439,7 @@ fn update_selection_buttons(state: &Rc<AppState>) {
         .map(|(paths, _)| paths.len())
         .unwrap_or(0);
     state.paste_sel.set_label("粘贴");
-    state.paste_sel.set_sensitive(clip_count > 0);
+    state.paste_sel.set_sensitive(clip_count > 0 && ssh);
     let total = state.row_paths.borrow().len();
     state.select_all_remote.set_label(&format!(
         "{} {}/{}",
@@ -2469,14 +2492,14 @@ fn update_local_buttons(state: &Rc<AppState>) {
 fn apply_action_visibility(state: &Rc<AppState>) {
     let config = state.config.borrow();
     let ssh = ssh_endpoint(state).is_some();
-    state.select_all_remote.set_visible(ssh);
+    state.select_all_remote.set_visible(true);
     state.select_all_local.set_visible(true);
-    state.download_sel.set_visible(ssh && config.show_download);
-    state.delete_sel.set_visible(ssh && config.show_delete);
-    state.copy_sel.set_visible(ssh && config.show_copy);
-    state.cut_sel.set_visible(ssh && config.show_cut);
-    state.paste_sel.set_visible(ssh && config.show_paste);
-    state.local_upload_sel.set_visible(ssh && config.show_upload);
+    state.download_sel.set_visible(config.show_download);
+    state.delete_sel.set_visible(config.show_delete);
+    state.copy_sel.set_visible(config.show_copy);
+    state.cut_sel.set_visible(config.show_cut);
+    state.paste_sel.set_visible(config.show_paste);
+    state.local_upload_sel.set_visible(config.show_upload);
     state.local_delete_sel.set_visible(config.show_delete);
     state.local_copy_sel.set_visible(config.show_copy);
     state.local_cut_sel.set_visible(config.show_cut);
@@ -3050,8 +3073,8 @@ fn apply_css(state: &Rc<AppState>, scale_percent: f64) {
          .drop-target {{ outline: 2px solid alpha(currentColor, 0.45); outline-offset: -2px; }}\
          .pane-title {{ font-size: {pt}px; opacity: 0.75; }}\
          .dock-head {{ padding: {rp}px 10px; background: alpha(currentColor, 0.035); }}\
-         .dock-actions {{ padding: 0 10px {ap}px 10px; background: transparent; }}\
-         .dock-actions button {{ min-height: {bh}px; padding: {bp}px 10px; }}\
+         .dock-actions {{ padding: 0 8px {ap}px 8px; background: transparent; }}\
+         .dock-actions button {{ min-height: {bh}px; padding: {bp}px 6px; }}\
          .file-row {{ padding: {rp}px 12px; min-height: {rh}px; }}\
          .file-icon {{ -gtk-icon-size: {ip}px; }}\
          .file-label {{ font-size: {ft}px; }}\
