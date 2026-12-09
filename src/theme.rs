@@ -60,6 +60,8 @@ pub(crate) fn apply_css(state: &Rc<AppState>, scale_percent: f64) {
          .preview-row {{ background: alpha(currentColor, 0.045); border-radius: 8px; margin: 2px 4px; }}\
          .preview-title {{ font-weight: 600; }}\
          .settings-button {{ background: alpha(currentColor, 0.08); border: 1px solid alpha(currentColor, 0.14); border-radius: 8px; padding: 4px 12px; min-height: 24px; }}\
+         button.compact {{ min-width: 20px; min-height: 20px; padding: 0 1px; border-radius: 6px; }}\
+         button.compact image {{ -gtk-icon-size: 13px; }}\
          list.navigation-sidebar row {{ border-radius: 7px; margin: 1px 6px; }}",
         tp = (2.0 * s).round(),
         bh = (26.0 * s).round(),

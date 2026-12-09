@@ -791,16 +791,19 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
                 label.set_hexpand(true);
                 let up = gtk::Button::from_icon_name("go-up-symbolic");
                 up.add_css_class("flat");
+                up.add_css_class("compact");
                 up.set_tooltip_text(Some("上移"));
                 up.set_sensitive(index > 0);
                 up.set_can_focus(false);
                 let down = gtk::Button::from_icon_name("go-down-symbolic");
                 down.add_css_class("flat");
+                down.add_css_class("compact");
                 down.set_tooltip_text(Some("下移"));
                 down.set_sensitive(index + 1 < len);
                 down.set_can_focus(false);
                 let delete = gtk::Button::from_icon_name("user-trash-symbolic");
                 delete.add_css_class("flat");
+                delete.add_css_class("compact");
                 delete.set_tooltip_text(Some("删除"));
                 delete.set_can_focus(false);
 
