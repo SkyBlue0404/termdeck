@@ -908,6 +908,19 @@ fn on_click(row: &gtk::ListBoxRow, action: impl Fn() + 'static) {
     row.add_controller(gesture);
 }
 
+fn on_click_count(row: &gtk::ListBoxRow, action: impl Fn(i32) + 'static) {
+    let gesture = gtk::GestureClick::new();
+    gesture.set_button(1);
+    gesture.connect_released(move |gesture, n_press, _, _| {
+        if gesture.current_button() != 1 {
+            return;
+        }
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+        action(n_press);
+    });
+    row.add_controller(gesture);
+}
+
 fn attach_drag(row: &gtk::ListBoxRow, payload: String) {
     let source = gtk::DragSource::new();
     source.set_actions(gdk::DragAction::COPY);
@@ -979,11 +992,35 @@ fn show_local(state: &Rc<AppState>) {
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
         let row = row_with_icon(&name, is_dir);
         if is_dir {
-            let state = Rc::clone(state);
             let path = path.to_string_lossy().to_string();
-            on_click(&row, move || {
-                *state.local_cwd.borrow_mut() = path.clone();
-                show_local(&state);
+            let check = gtk::CheckButton::new();
+            check.set_active(false);
+            check.set_can_target(false);
+            check.set_can_focus(false);
+            if let Some(line) = row.child().and_downcast::<gtk::Box>() {
+                line.prepend(&check);
+            }
+            let sel_state = Rc::clone(state);
+            let sel_path = path.clone();
+            let nav_state = Rc::clone(state);
+            let nav_path = path.clone();
+            let check_toggle = check.clone();
+            on_click_count(&row, move |n_press| {
+                if n_press >= 2 {
+                    *nav_state.local_cwd.borrow_mut() = nav_path.clone();
+                    show_local(&nav_state);
+                    return;
+                }
+                let now = !check_toggle.is_active();
+                check_toggle.set_active(now);
+                let mut selected = sel_state.local_selected.borrow_mut();
+                if now {
+                    selected.insert(sel_path.clone());
+                } else {
+                    selected.remove(&sel_path);
+                }
+                drop(selected);
+                update_local_buttons(&sel_state);
             });
         } else {
             let path = path.to_string_lossy().to_string();
@@ -1099,11 +1136,34 @@ fn refresh_remote(state: &Rc<AppState>) -> bool {
         let path = remote_join(&cwd, &name);
         let row = row_with_icon(&name, is_dir);
         if is_dir {
-            let state = Rc::clone(state);
-            let path = path.clone();
-            on_click(&row, move || {
-                *state.remote_cwd.borrow_mut() = path.clone();
-                refresh_remote(&state);
+            let check = gtk::CheckButton::new();
+            check.set_active(false);
+            check.set_can_target(false);
+            check.set_can_focus(false);
+            if let Some(line) = row.child().and_downcast::<gtk::Box>() {
+                line.prepend(&check);
+            }
+            let sel_state = Rc::clone(state);
+            let sel_path = path.clone();
+            let nav_state = Rc::clone(state);
+            let nav_path = path.clone();
+            let check_toggle = check.clone();
+            on_click_count(&row, move |n_press| {
+                if n_press >= 2 {
+                    *nav_state.remote_cwd.borrow_mut() = nav_path.clone();
+                    refresh_remote(&nav_state);
+                    return;
+                }
+                let now = !check_toggle.is_active();
+                check_toggle.set_active(now);
+                let mut selected = sel_state.selected_remote.borrow_mut();
+                if now {
+                    selected.insert(sel_path.clone());
+                } else {
+                    selected.remove(&sel_path);
+                }
+                drop(selected);
+                update_selection_buttons(&sel_state);
             });
         } else {
             state
@@ -1199,6 +1259,7 @@ fn download(
     let remote = remote_path.to_string();
     std::thread::spawn(move || {
         let result = std::process::Command::new("scp")
+            .arg("-r")
             .arg("-o")
             .arg(format!("ControlPath={control}"))
             .arg(format!("{dest}:{remote}"))
@@ -1225,6 +1286,7 @@ fn upload_file(state: &Rc<AppState>, local_path: &str, remote_dir: &str) {
     let remote = remote_dir.to_string();
     std::thread::spawn(move || {
         let result = std::process::Command::new("scp")
+            .arg("-r")
             .arg("-o")
             .arg(format!("ControlPath={control}"))
             .arg(&local)
@@ -1626,7 +1688,12 @@ fn delete_local_selected(state: &Rc<AppState>) {
         }
         let mut failed = Vec::new();
         for path in &paths {
-            if let Err(err) = std::fs::remove_file(path) {
+            let result = if std::path::Path::new(path).is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            };
+            if let Err(err) = result {
                 failed.push(format!("{path}: {err}"));
             }
         }
@@ -1661,7 +1728,7 @@ fn perform_delete(state: &Rc<AppState>, paths: &[String]) {
         return;
     };
     let quoted: Vec<String> = paths.iter().map(|path| shell_quote(path)).collect();
-    let command = format!("rm -f -- {}", quoted.join(" "));
+    let command = format!("rm -rf -- {}", quoted.join(" "));
     let count = paths.len();
     let tx = state.transfer_tx.clone();
     std::thread::spawn(move || {
