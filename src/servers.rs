@@ -2,9 +2,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use adw::prelude::*;
-use gtk::gdk;
+use gtk::{gdk, glib};
 use vte4::prelude::*;
 
 use crate::*;
@@ -133,7 +134,21 @@ pub(crate) fn show_group(state: &Rc<AppState>) {
         button.connect_clicked(move |_| {
             let pane = pane_state.active.borrow().clone();
             if let Some(pane) = pane {
-                pane.terminal.feed_child(format!("{command}\n").as_bytes());
+                let terminal = pane.terminal.clone();
+                let lines: Vec<String> = command.lines().map(str::to_string).collect();
+                if lines.is_empty() {
+                    terminal.feed_child(b"\n");
+                } else {
+                    for (index, line) in lines.into_iter().enumerate() {
+                        let terminal = terminal.clone();
+                        glib::timeout_add_local_once(
+                            Duration::from_millis(120 * index as u64),
+                            move || {
+                                terminal.feed_child(format!("{line}\n").as_bytes());
+                            },
+                        );
+                    }
+                }
                 pane.terminal.grab_focus();
             }
         });
@@ -141,6 +156,7 @@ pub(crate) fn show_group(state: &Rc<AppState>) {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn row_parts(row: &gtk::ListBoxRow) -> Vec<gtk::Entry> {
     let mut entries = Vec::new();
     let Some(child) = row.child() else {
@@ -313,10 +329,6 @@ pub(crate) fn add_command_row(list: &gtk::ListBox, label: &str, command: &str) {
     label_entry.set_text(label);
     label_entry.set_placeholder_text(Some("按钮名称"));
     label_entry.set_width_chars(10);
-    let command_entry = gtk::Entry::new();
-    command_entry.set_text(command);
-    command_entry.set_placeholder_text(Some("实际发送的命令"));
-    command_entry.set_hexpand(true);
     let remove = gtk::Button::from_icon_name("user-trash-symbolic");
     remove.add_css_class("flat");
     let row_clone = row.clone();
@@ -325,12 +337,36 @@ pub(crate) fn add_command_row(list: &gtk::ListBox, label: &str, command: &str) {
         list_clone.remove(&row_clone);
     });
     line.append(&label_entry);
-    line.append(&command_entry);
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    line.append(&spacer);
     line.append(&remove);
-    row.set_child(Some(&line));
+
+    let buffer = gtk::TextBuffer::new(None);
+    buffer.set_text(command);
+    let view = gtk::TextView::with_buffer(&buffer);
+    view.set_wrap_mode(gtk::WrapMode::WordChar);
+    view.set_top_margin(4);
+    view.set_bottom_margin(4);
+    view.set_left_margin(4);
+    view.set_right_margin(4);
+    let scroller = gtk::ScrolledWindow::builder()
+        .child(&view)
+        .height_request(64)
+        .build();
+
+    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    vbox.set_margin_start(6);
+    vbox.set_margin_end(6);
+    vbox.set_margin_top(4);
+    vbox.set_margin_bottom(4);
+    vbox.append(&line);
+    vbox.append(&scroller);
+    row.set_child(Some(&vbox));
     list.append(&row);
 }
 
+#[allow(dead_code)]
 pub(crate) fn collect_rows(list: &gtk::ListBox) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut index = 0;
@@ -338,6 +374,58 @@ pub(crate) fn collect_rows(list: &gtk::ListBox) -> Vec<(String, String)> {
         let entries = row_parts(&row);
         if entries.len() >= 2 {
             out.push((entries[0].text().to_string(), entries[1].text().to_string()));
+        }
+        index += 1;
+    }
+    out
+}
+
+fn first_entry(widget: &gtk::Widget) -> Option<gtk::Entry> {
+    if let Ok(entry) = widget.clone().downcast::<gtk::Entry>() {
+        return Some(entry);
+    }
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        if let Some(found) = first_entry(&current) {
+            return Some(found);
+        }
+        child = current.next_sibling();
+    }
+    None
+}
+
+fn first_text_view(widget: &gtk::Widget) -> Option<gtk::TextView> {
+    if let Ok(view) = widget.clone().downcast::<gtk::TextView>() {
+        return Some(view);
+    }
+    let mut child = widget.first_child();
+    while let Some(current) = child {
+        if let Some(found) = first_text_view(&current) {
+            return Some(found);
+        }
+        child = current.next_sibling();
+    }
+    None
+}
+
+pub(crate) fn collect_commands(list: &gtk::ListBox) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut index = 0;
+    while let Some(row) = list.row_at_index(index) {
+        if let Some(child) = row.child() {
+            let label = first_entry(&child)
+                .map(|entry| entry.text().to_string())
+                .unwrap_or_default();
+            let command = first_text_view(&child)
+                .map(|view| {
+                    view.buffer()
+                        .text(&view.buffer().start_iter(), &view.buffer().end_iter(), true)
+                        .to_string()
+                })
+                .unwrap_or_default();
+            if !label.is_empty() || !command.is_empty() {
+                out.push((label, command));
+            }
         }
         index += 1;
     }
@@ -364,7 +452,7 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         let current_group = Rc::clone(&current_group);
         Rc::new(move || {
             let index = current_group.get();
-            let rows = collect_rows(&commands_list);
+            let rows = collect_commands(&commands_list);
             if let Some(group) = working.borrow_mut().groups.get_mut(index) {
                 group.commands = rows
                     .into_iter()
