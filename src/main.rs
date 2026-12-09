@@ -784,7 +784,8 @@ fn poll_follow(state: &Rc<AppState>) {
             .pid
             .get()
             .and_then(|pid| find_ssh_child(pid.0));
-        match (detected, pane.manual.borrow().clone()) {
+        let current = pane.manual.borrow().clone();
+        match (detected, current) {
             (Some((dest, port, control)), None) => {
                 *pane.manual.borrow_mut() = Some((control.clone(), dest.clone()));
                 std::thread::spawn(move || ensure_master(&dest, &port, &control));
