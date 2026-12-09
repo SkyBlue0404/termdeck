@@ -544,6 +544,11 @@ pub(crate) fn build_ui(app: &adw::Application) {
 
     open_tab(&state, SessionSpec::local());
     window.present();
+
+    // Handy for screenshots and testing: open the settings dialog at startup.
+    if std::env::var_os("TERMDECK_OPEN_SETTINGS").is_some() {
+        open_settings(&state);
+    }
 }
 
 pub(crate) fn schedule_refresh(state: &Rc<AppState>) {

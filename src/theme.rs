@@ -55,6 +55,8 @@ pub(crate) fn apply_css(state: &Rc<AppState>, scale_percent: f64) {
          .preset-bar {{ background: alpha(currentColor, 0.03); border-top: 1px solid alpha(currentColor, 0.06); }}\
          .preset-button {{ font-size: {ft}px; min-height: {bh}px; padding: {bp}px 12px; border-radius: 999px; }}\
          list.navigation-sidebar {{ background: transparent; }}\
+         .settings-card {{ background: alpha(currentColor, 0.035); border: 1px solid alpha(currentColor, 0.08); border-radius: 10px; padding: 12px; }}\
+         .field-label {{ opacity: 0.65; font-size: 0.9em; }}\
          list.navigation-sidebar row {{ border-radius: 7px; margin: 1px 6px; }}",
         tp = (2.0 * s).round(),
         bh = (26.0 * s).round(),

@@ -188,6 +188,19 @@ pub(crate) fn empty_server() -> Server {
     }
 }
 
+fn attach_field(
+    grid: &gtk::Grid,
+    label: &str,
+    widget: &impl IsA<gtk::Widget>,
+    row: i32,
+) {
+    let text = gtk::Label::new(Some(label));
+    text.add_css_class("field-label");
+    text.set_xalign(1.0);
+    grid.attach(&text, 0, row, 1, 1);
+    grid.attach(widget, 1, row, 1, 1);
+}
+
 #[allow(dead_code)]
 pub(crate) fn add_server_row(list: &gtk::ListBox, server: &Server) {
     let row = gtk::ListBoxRow::new();
@@ -475,18 +488,24 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
     s_pass.set_visibility(false);
     s_pass.set_width_chars(12);
 
-    let server_top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    server_top.append(&s_name);
-    server_top.append(&s_kind);
-    let server_fields = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-    server_fields.append(&s_host);
-    server_fields.append(&s_port);
-    server_fields.append(&s_user);
-    server_fields.append(&s_pass);
+    let server_grid = gtk::Grid::builder()
+        .row_spacing(6)
+        .column_spacing(10)
+        .build();
+    server_grid.set_hexpand(true);
+    attach_field(&server_grid, "名称", &s_name, 0);
+    attach_field(&server_grid, "类型", &s_kind, 1);
+    attach_field(&server_grid, "主机", &s_host, 2);
+    attach_field(&server_grid, "端口", &s_port, 3);
+    attach_field(&server_grid, "用户名", &s_user, 4);
+    attach_field(&server_grid, "密码", &s_pass, 5);
+    let port_hint = gtk::Label::new(Some("串口连接时填波特率"));
+    port_hint.add_css_class("dim-label");
+    port_hint.set_xalign(0.0);
+    server_grid.attach(&port_hint, 1, 6, 1, 1);
     let server_editor = gtk::Box::new(gtk::Orientation::Vertical, 6);
     server_editor.set_hexpand(true);
-    server_editor.append(&server_top);
-    server_editor.append(&server_fields);
+    server_editor.append(&server_grid);
 
     let kind_label = |index: u32| match index {
         1 => "telnet",
@@ -684,9 +703,12 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
         .vexpand(true)
         .height_request(160)
         .build();
-    let editor = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let editor = gtk::Box::new(gtk::Orientation::Vertical, 4);
     editor.set_hexpand(true);
-    editor.append(&gtk::Label::new(Some("命令内容（可多行）")));
+    let command_label = gtk::Label::new(Some("命令内容（可多行）"));
+    command_label.add_css_class("field-label");
+    command_label.set_xalign(0.0);
+    editor.append(&command_label);
     editor.append(&command_scroller);
 
     let group_dd = gtk::DropDown::from_strings(&["通用"]);
@@ -920,54 +942,66 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
     content.set_margin_bottom(12);
     content.set_margin_start(12);
     content.set_margin_end(12);
-    content.append(&servers_title);
     let password_note =
         gtk::Label::new(Some("密码以明文保存在本机 ~/.config/termdeck/config.json"));
     password_note.add_css_class("dim-label");
     password_note.set_xalign(0.0);
-    content.append(&password_note);
+    let server_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    server_card.add_css_class("settings-card");
+    server_card.append(&servers_title);
+    server_card.append(&password_note);
     let server_split = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     server_split.set_height_request(150);
     server_split.append(&servers_scroller);
     server_split.append(&server_editor);
-    content.append(&server_split);
+    server_card.append(&server_split);
     let server_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     server_buttons.append(&add_server);
     server_buttons.append(&remove_server);
-    content.append(&server_buttons);
-    content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    content.append(&commands_title);
+    server_card.append(&server_buttons);
+    content.append(&server_card);
+
+    let commands_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    commands_card.add_css_class("settings-card");
+    commands_card.append(&commands_title);
     let group_line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     group_line.append(&group_dd);
     group_line.append(&remove_group);
-    content.append(&group_line);
+    commands_card.append(&group_line);
 
     let command_split = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     command_split.set_height_request(220);
     command_split.append(&commands_scroller);
-    let editor_column = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    let editor_column = gtk::Box::new(gtk::Orientation::Vertical, 4);
     editor_column.set_hexpand(true);
+    let name_label = gtk::Label::new(Some("按钮名称"));
+    name_label.add_css_class("field-label");
+    name_label.set_xalign(0.0);
+    editor_column.append(&name_label);
     editor_column.append(&name_entry);
     editor_column.append(&editor);
     command_split.append(&editor_column);
-    content.append(&command_split);
+    commands_card.append(&command_split);
 
     let command_buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     command_buttons.append(&add_command);
     command_buttons.append(&remove_command);
-    content.append(&command_buttons);
+    commands_card.append(&command_buttons);
 
     let new_group_line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     new_group_line.append(&add_group_entry);
     new_group_line.append(&add_group);
-    content.append(&new_group_line);
-    content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    content.append(&ops_title);
-    content.append(&ops_line1);
-    content.append(&ops_line2);
-    content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    content.append(&ui_title);
-    content.append(&font_line);
+    commands_card.append(&new_group_line);
+    content.append(&commands_card);
+
+    let appearance_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    appearance_card.add_css_class("settings-card");
+    appearance_card.append(&ops_title);
+    appearance_card.append(&ops_line1);
+    appearance_card.append(&ops_line2);
+    appearance_card.append(&ui_title);
+    appearance_card.append(&font_line);
+    content.append(&appearance_card);
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     buttons.set_halign(gtk::Align::End);
@@ -1204,4 +1238,6 @@ pub(crate) fn open_settings(state: &Rc<AppState>) {
     }
     load_group(0);
     dialog.present(Some(&state.window));
+    let adjust = scroller.vadjustment();
+    glib::idle_add_local_once(move || adjust.set_value(0.0));
 }
