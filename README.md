@@ -37,6 +37,18 @@ cargo run
 
 构建依赖：`libgtk-4-dev`、`libadwaita-1-dev`、`libvte-2.91-gtk4-dev`。
 
+## 安装包（Debian / Ubuntu）
+
+从 [Releases](https://github.com/SkyBlue0404/termdeck/releases) 下载 `termdeck_<版本>_amd64.deb`，然后：
+
+```bash
+sudo apt install ./termdeck_1.0.2_amd64.deb
+```
+
+也可以自己打包：`./scripts/build-deb.sh`，产物在 `target/deb/`。
+
+> Windows 版暂不可用：终端组件 VTE 只有 Linux 实现，移植需要替换整个终端层。
+
 ## 项目结构
 
 ```

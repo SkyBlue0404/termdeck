@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=TermDeck
+GenericName=Terminal Workspace
+Comment=Terminal-first remote workspace with SSH, Telnet, serial and local shells
+Exec=termdeck
+Icon=io.github.termdeck.TermDeck
+Terminal=false
+Categories=Network;FileTransfer;System;TerminalEmulator;
+Keywords=SSH;SFTP;Telnet;Serial;SCP;Terminal;
+StartupNotify=true
+StartupWMClass=termdeck
