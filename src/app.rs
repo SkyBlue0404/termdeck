@@ -314,6 +314,7 @@ pub(crate) fn build_ui(app: &adw::Application) {
         listing_gen: Cell::new(0),
         listing_pending: Cell::new(false),
         listing_ok: Cell::new(false),
+        listing_endpoint: RefCell::new(None),
         selected_remote: RefCell::new(HashSet::new()),
         select_all_remote,
         select_all_local,

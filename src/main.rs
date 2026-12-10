@@ -219,6 +219,7 @@ struct AppState {
     listing_gen: Cell<u64>,
     listing_pending: Cell<bool>,
     listing_ok: Cell<bool>,
+    listing_endpoint: RefCell<Option<(String, String)>>,
 }
 
 struct TerminalPane {

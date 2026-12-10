@@ -292,6 +292,11 @@ pub(crate) fn show_local(state: &Rc<AppState>) {
 
 pub(crate) fn refresh_remote(state: &Rc<AppState>) -> bool {
     let Some((control, dest)) = ssh_endpoint(state) else {
+        // Invalidate any listing still in flight for a session that is gone.
+        state.listing_gen.set(state.listing_gen.get() + 1);
+        state.listing_pending.set(false);
+        state.listing_ok.set(false);
+        *state.listing_endpoint.borrow_mut() = None;
         clear_list(&state.remote_list);
         state.remote_path.set_text("远程（连接 SSH 后显示）");
         let row = row_with_icon("当前会话不是 SSH", false);
@@ -299,8 +304,15 @@ pub(crate) fn refresh_remote(state: &Rc<AppState>) -> bool {
         update_selection_buttons(state);
         return false;
     };
+    let endpoint = (control.clone(), dest.clone());
     if state.listing_pending.get() {
-        return false;
+        let same = state.listing_endpoint.borrow().as_ref() == Some(&endpoint);
+        if same {
+            return state.listing_ok.get();
+        }
+        // A different session is asking now; the old result will be ignored.
+        state.listing_gen.set(state.listing_gen.get() + 1);
+        state.listing_pending.set(false);
     }
     let cwd = state.remote_cwd.borrow().clone();
     state.remote_path.set_text(&format!("远程 · {cwd}"));
@@ -312,6 +324,7 @@ pub(crate) fn refresh_remote(state: &Rc<AppState>) -> bool {
     state.listing_gen.set(generation);
     state.listing_pending.set(true);
     state.listing_ok.set(false);
+    *state.listing_endpoint.borrow_mut() = Some(endpoint);
 
     let tx = state.listing_tx.clone();
     let command = format!("cd -- {} && pwd && ls -1p", shell_quote(&cwd));
@@ -319,8 +332,17 @@ pub(crate) fn refresh_remote(state: &Rc<AppState>) -> bool {
     let dest_copy = dest.clone();
     let requested = cwd.clone();
     std::thread::spawn(move || {
-        let output = std::process::Command::new("ssh")
-            .args(["-S", &control_copy, "-T", &dest_copy, "--", &command])
+        let output = std::process::Command::new("timeout")
+            .args([
+                "8",
+                "ssh",
+                "-S",
+                &control_copy,
+                "-T",
+                &dest_copy,
+                "--",
+                &command,
+            ])
             .output();
         let (cwd, entries) = match output {
             Ok(output) if output.status.success() => {
@@ -344,10 +366,15 @@ pub(crate) fn refresh_remote(state: &Rc<AppState>) -> bool {
                 }
                 (cwd, Ok(entries))
             }
-            Ok(output) => (
-                requested.clone(),
-                Err(String::from_utf8_lossy(&output.stderr).trim().to_string()),
-            ),
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let message = if stderr.is_empty() && output.status.code() == Some(124) {
+                    "读取超时（8 秒）".to_string()
+                } else {
+                    stderr
+                };
+                (requested.clone(), Err(message))
+            }
             Err(err) => (requested.clone(), Err(err.to_string())),
         };
         let _ = tx.send(RemoteListing {
